@@ -137,18 +137,41 @@ function methods(): string[] {
   return sent.map((request) => request.method);
 }
 
-/** Let fake time and real I/O (XHR replies, hashing) run until `promise` settles. */
+/** How long, in real time, a test waits for a state before it fails. */
+const REAL_WAIT_MS = 4000;
+
+/**
+ * Let real I/O (XHR replies, hashing) and fake time run until `ready()` holds.
+ * The wait is bounded in real time, not in turns of the event loop: hashing a
+ * file is real work on other threads, and a busy machine needs more turns for
+ * it than any fixed count allows.
+ */
+async function until(ready: () => boolean, fakeStepMs = 10): Promise<void> {
+  const deadline = Date.now() + REAL_WAIT_MS;
+  while (!ready()) {
+    if (Date.now() > deadline) throw new Error("The awaited state never came.");
+    await new Promise((resolve) => realSetImmediate(resolve));
+    await vi.advanceTimersByTimeAsync(fakeStepMs);
+  }
+}
+
+/** Let fake time and real I/O run until `promise` settles. */
 async function settle<T>(promise: Promise<T>): Promise<T> {
   let done = false;
   promise.then(
     () => (done = true),
     () => (done = true),
   );
-  for (let step = 0; step < 2000 && !done; step += 1) {
-    await new Promise((resolve) => realSetImmediate(resolve));
-    await vi.advanceTimersByTimeAsync(250);
-  }
+  await until(() => done, 250);
   return promise;
+}
+
+/**
+ * The state after the first PATCH got no answer: the offset request that tus
+ * tries at once failed too, and the next try waits on its one-second timer.
+ */
+function waitingForSecondRetry(): boolean {
+  return sent.length === 3 && vi.getTimerCount() === 1;
 }
 
 async function failure(promise: Promise<unknown>): Promise<unknown> {
@@ -365,17 +388,8 @@ describe("uploadAttachment with the real tus-js-client", () => {
       () => (outcome = "resolved"),
       (caught: unknown) => (outcome = caught),
     );
-    // The PATCH fails, the offset request tried at once fails too, and the
-    // next try waits on a one-second timer.
-    for (let step = 0; step < 200 && sent.length < 3; step += 1) {
-      await new Promise((resolve) => realSetImmediate(resolve));
-      await vi.advanceTimersByTimeAsync(10);
-    }
-    for (let step = 0; step < 5; step += 1) {
-      await new Promise((resolve) => realSetImmediate(resolve));
-    }
+    await until(waitingForSecondRetry);
     expect(methods()).toEqual(["POST", "PATCH", "HEAD"]);
-    expect(vi.getTimerCount()).toBe(1);
     const records = resumeRecords();
     expect(Object.keys(records)).toHaveLength(1);
 
@@ -402,10 +416,7 @@ describe("uploadAttachment with the real tus-js-client", () => {
       controller.signal,
     );
     upload.catch(() => undefined);
-    for (let step = 0; step < 200 && sent.length < 2; step += 1) {
-      await new Promise((resolve) => realSetImmediate(resolve));
-      await vi.advanceTimersByTimeAsync(10);
-    }
+    await until(() => sent.length === 2);
     expect(methods()).toEqual(["POST", "PATCH"]);
     expect(abortedRequests).toEqual([]);
     const records = resumeRecords();
@@ -435,14 +446,7 @@ describe("uploadAttachment with the real tus-js-client", () => {
       controller.signal,
     );
     upload.catch(() => undefined);
-    for (let step = 0; step < 200 && sent.length < 3; step += 1) {
-      await new Promise((resolve) => realSetImmediate(resolve));
-      await vi.advanceTimersByTimeAsync(10);
-    }
-    for (let step = 0; step < 5; step += 1) {
-      await new Promise((resolve) => realSetImmediate(resolve));
-    }
-    expect(vi.getTimerCount()).toBe(1);
+    await until(waitingForSecondRetry);
 
     // Fire the retry timer: tus begins its start() and waits on promises.
     vi.advanceTimersByTime(1000);
