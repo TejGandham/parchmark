@@ -55,6 +55,14 @@ async def _get_owned_note(db: AsyncSession, user_id: int, note_id: str) -> Note 
     return result.scalar_one_or_none()
 
 
+async def get_owned_note_or_404(db: AsyncSession, current_user: User, note_id: str) -> Note:
+    """Return the user's note, or raise the 404 that a missing note and another user's note share."""
+    note = await _get_owned_note(db, current_user.id, note_id)  # type: ignore[arg-type]
+    if note is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Note not found")
+    return note
+
+
 async def list_notes(db: AsyncSession, current_user: User) -> list[NoteResponse]:
     """Return all notes for the authenticated user as response schemas."""
     result = await db.execute(select(Note).options(selectinload(Note.tags)).filter(Note.user_id == current_user.id))

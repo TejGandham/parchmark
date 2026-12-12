@@ -3,10 +3,11 @@ FastAPI main application entry point for ParchMark backend.
 Configures CORS, routers, database initialization, and exception handlers.
 """
 
+import asyncio
 import logging
 import os
 import re
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request
@@ -14,9 +15,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.auth.oidc_validator import oidc_validator
-from app.database.database import async_engine
+from app.database.database import AsyncSessionLocal, async_engine
 from app.database.init_db import init_database
-from app.routers import artifact_content, artifacts, auth, health, notes, settings
+from app.routers import artifact_content, artifacts, attachment_uploads, attachments, auth, health, notes, settings
+from app.services.attachment_upload_service import sweep_expired_uploads
 from app.services.note_event_streams import note_event_stream_manager
 from app.services.note_events import create_note_event_listener
 from app.version import VERSION, get_version_info
@@ -87,6 +89,9 @@ async def lifespan(app: FastAPI):
         logger.critical(f"Note event listener startup error: {e}")
         raise RuntimeError(f"Note event listener startup failed: {e}") from e
 
+    # Removes abandoned attachment uploads once they have expired, beside the requests
+    expired_upload_sweep = asyncio.create_task(sweep_expired_uploads(AsyncSessionLocal))
+
     logger.info("ParchMark API startup complete")
 
     yield
@@ -102,6 +107,11 @@ async def lifespan(app: FastAPI):
     if active_note_event_listener is not None:
         await active_note_event_listener.stop()
         app.state.note_event_listener = None
+
+    # Stop the expired-upload sweep while the engine is still open
+    expired_upload_sweep.cancel()
+    with suppress(asyncio.CancelledError):
+        await expired_upload_sweep
 
     # Close OIDC validator HTTP client
     await oidc_validator.close()
@@ -154,8 +164,20 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins,
     allow_credentials=True,
-    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],
+    # What a resumable upload client has to read from the attachment upload routes.
+    expose_headers=[
+        "Location",
+        "Upload-Offset",
+        "Upload-Length",
+        "Upload-Expires",
+        "Upload-Metadata",
+        "Tus-Resumable",
+        "Tus-Version",
+        "Tus-Extension",
+        "Tus-Max-Size",
+    ],
 )
 
 
@@ -197,6 +219,9 @@ async def general_exception_handler(request: Request, exc: Exception):
 # Register routers with /api prefix
 app.include_router(auth.router, prefix="/api")
 app.include_router(notes.router, prefix="/api")
+app.include_router(attachments.router, prefix="/api")
+app.include_router(attachments.limits_router, prefix="/api")
+app.include_router(attachment_uploads.router, prefix="/api")
 app.include_router(settings.router, prefix="/api")
 app.include_router(artifacts.router, prefix="/api")
 app.include_router(artifact_content.router)

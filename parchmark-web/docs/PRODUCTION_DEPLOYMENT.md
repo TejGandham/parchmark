@@ -62,9 +62,19 @@ OIDC_AUDIENCE=parchmark
 OIDC_OPAQUE_TOKEN_PREFIX=           # optional: restrict opaque token format (e.g. "authelia_at_")
 OIDC_DISCOVERY_URL=                 # optional: separate discovery URL (e.g. internal cluster DNS)
 OIDC_USERNAME_CLAIM=preferred_username
+ATTACHMENT_MAX_FILE_MB=50           # optional: largest note attachment in MB (default 50, at most 1024)
+ATTACHMENT_MAX_FILES_PER_NOTE=20    # optional: most attachments on one note (default 20)
 ```
 
-The frontend is built with `VITE_API_URL=/api`, so all API calls stay same-origin and Nginx in the frontend image proxies them to the backend. Never commit secrets; rotate `SECRET_KEY` and the DB password periodically (rotating `SECRET_KEY` invalidates all outstanding local JWTs).
+The frontend is built with `VITE_API_URL=/api`, so all API calls stay same-origin: the ingress routes `/api/` to the backend service and everything else to the frontend. Never commit secrets; rotate `SECRET_KEY` and the DB password periodically (rotating `SECRET_KEY` invalidates all outstanding local JWTs).
+
+Note attachments upload through `/api/notes/<id>/attachments/uploads` as resumable uploads (tus 1.0), in requests of at most 16 MiB. The ingress and any proxy in front of it must pass `POST`, `HEAD`, `PATCH` and `DELETE` on that path and a 16 MiB request body. A proxy that buffers request bodies still works, but an upload request that is cut off then loses the bytes of that request; one that streams them keeps what arrived. A proxy must also pass the backend's 4xx and 5xx answers on that path unchanged: the UI refreshes its token on a 401, asks for the offset again on a 409 and retries a 5xx. It stops on any other 4xx to a request that starts an upload or sends bytes. A 404 or a 410 to the offset request (`HEAD`) says the upload is gone, and the UI then sends the file again from the start, so a proxy must never answer 404 or 410 for a backend that is down.
+
+A proxy's time limit on one request applies to each upload request. Traefik reads a whole request for at most 60 seconds by default (`readTimeout`), so it cuts off a 16 MiB request from a client slower than about 2.2 Mbit/s and answers 504. The bytes that arrived are stored, and the UI asks for the offset and continues from there.
+
+Memory does not grow with file size: the backend and PostgreSQL each ran with a 256 MB limit while storing and serving files of up to 1 GB. Attachment bytes are stored in PostgreSQL, so they count toward database size and backups. An upload that is never finished expires when it is 24 hours old. While the backend runs, it removes expired uploads every 15 minutes; the first round comes 15 minutes after a start.
+
+Deleting stored bytes is the slow operation: with those limits 50 MB took 1 to 3 seconds, 500 MB took 17 seconds and 1 GB took 53 seconds. A note's files are deleted in the request that deletes the note, so a note that holds 1 GB takes about a minute to delete. If a proxy gives up first (nginx waits 60 seconds by default, Cloudflare 125), the deletion still completes.
 
 ## Artifact Content Origin
 

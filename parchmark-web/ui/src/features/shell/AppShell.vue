@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 
 import { useAuth } from "@/features/auth/useAuth";
 import MarkdownProse from "@/features/notes/MarkdownProse.vue";
+import NoteAttachments from "@/features/notes/NoteAttachments.vue";
 import NoteEditor from "@/features/notes/NoteEditor.vue";
 import NoteTagEditor from "@/features/notes/NoteTagEditor.vue";
 import {
@@ -12,6 +13,7 @@ import {
   relTime,
   wordCount,
 } from "@/features/notes/noteMockHelpers";
+import { useAttachments } from "@/features/notes/useAttachments";
 import { useNoteEvents } from "@/features/notes/useNoteEvents";
 import { useNotes } from "@/features/notes/useNotes";
 import ArtifactsView from "@/features/artifacts/ArtifactsView.vue";
@@ -150,6 +152,13 @@ const filteredNotes = computed(() => {
 
 const activeNote = computed(
   () => notes.value.find((note) => note.id === activeId.value) ?? null,
+);
+
+// One attachment state for the active note, shared by the edit-mode and
+// read-mode panels, so an upload or removal still running when the mode
+// changes lands in the panel that is shown.
+const attachmentsController = useAttachments(
+  () => activeNote.value?.id ?? null,
 );
 
 const activeTitle = computed(() =>
@@ -449,6 +458,14 @@ function handleNoteMenuAction(id: NoteMenuAction) {
             @add-tag="addTagToActiveNote"
             @remove-tag="removeTagFromActiveNote"
           />
+          <!-- Edit mode shows the attachments panel above the editor, where the
+               attach control is in view; read mode lists the files after the
+               note body. -->
+          <NoteAttachments
+            v-if="mode === 'edit'"
+            :controller="attachmentsController"
+            :editable="true"
+          />
           <NoteEditor
             v-if="mode === 'edit'"
             v-model="draftContent"
@@ -458,7 +475,13 @@ function handleNoteMenuAction(id: NoteMenuAction) {
             @save="saveDraft"
             @cancel="cancelEdit"
           />
-          <MarkdownProse v-else :markdown="activeNote.content" />
+          <template v-else>
+            <MarkdownProse :markdown="activeNote.content" />
+            <NoteAttachments
+              :controller="attachmentsController"
+              :editable="false"
+            />
+          </template>
         </div>
       </section>
 
