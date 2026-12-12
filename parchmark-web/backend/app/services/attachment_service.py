@@ -8,8 +8,9 @@ note id, so an attachment of a different note is a 404 ``Attachment not found``.
 Upload rules: the filename is reduced to its basename without control
 characters; its extension must be in ``ALLOWED_TYPES``, and the stored content
 type is the one mapped there (the client's content type is ignored). Files are
-read in chunks and rejected as soon as they pass ``MAX_ATTACHMENT_BYTES``; a
-note holds at most ``MAX_ATTACHMENTS_PER_NOTE`` files.
+read in chunks and rejected as soon as they pass the size limit; a note holds
+at most the per-note limit of files. Both limits come from
+``app.attachment_settings`` and are read on every request.
 
 Downloads are always served as ``Content-Disposition: attachment`` with
 ``nosniff``, never inline, so the browser does not render the content.
@@ -27,17 +28,17 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import undefer
 
+from app import attachment_settings
 from app.models.models import User
 from app.models.note_attachment import NoteAttachment
-from app.schemas.attachment import AttachmentResponse
+from app.schemas.attachment import AttachmentLimitsResponse, AttachmentResponse
 from app.schemas.schemas import DeleteResponse
 from app.services.notes_service import get_owned_note_or_404
 
 logger = logging.getLogger(__name__)
 
-MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
-MAX_ATTACHMENTS_PER_NOTE = 20
 MAX_FILENAME_LENGTH = 255
+_BYTES_PER_MB = 1024 * 1024
 _READ_CHUNK_BYTES = 64 * 1024
 
 ALLOWED_TYPES: dict[str, str] = {
@@ -133,14 +134,26 @@ def content_disposition(filename: str) -> str:
     return f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(filename, safe='')}"
 
 
+def limits() -> AttachmentLimitsResponse:
+    """Return the attachment limits now in force, for clients that check a file before uploading it."""
+    return AttachmentLimitsResponse(
+        maxFileBytes=attachment_settings.MAX_FILE_MB * _BYTES_PER_MB,
+        maxFilesPerNote=attachment_settings.MAX_FILES_PER_NOTE,
+    )
+
+
 async def _read_capped(file: UploadFile) -> bytes:
-    """Read the upload in chunks, stopping with a 413 as soon as it passes MAX_ATTACHMENT_BYTES."""
+    """Read the upload in chunks, stopping with a 413 as soon as it passes the size limit."""
+    max_mb = attachment_settings.MAX_FILE_MB
+    max_bytes = max_mb * _BYTES_PER_MB
     chunks: list[bytes] = []
     total = 0
     while chunk := await file.read(_READ_CHUNK_BYTES):
         total += len(chunk)
-        if total > MAX_ATTACHMENT_BYTES:
-            raise HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail="File is larger than 10 MB")
+        if total > max_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail=f"File is larger than {max_mb} MB"
+            )
         chunks.append(chunk)
     if total == 0:
         raise _bad_request("File is empty")
@@ -181,10 +194,11 @@ async def upload_attachment(db: AsyncSession, current_user: User, note_id: str, 
     content_type = content_type_for(filename)
 
     count = await db.scalar(select(func.count()).select_from(NoteAttachment).filter(NoteAttachment.note_id == note_id))
-    if (count or 0) >= MAX_ATTACHMENTS_PER_NOTE:
+    max_files = attachment_settings.MAX_FILES_PER_NOTE
+    if (count or 0) >= max_files:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail=f"A note can have at most {MAX_ATTACHMENTS_PER_NOTE} attachments",
+            detail=f"A note can have at most {max_files} attachments",
         )
 
     data = await _read_capped(file)

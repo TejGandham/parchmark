@@ -2,32 +2,26 @@
 import { computed, ref } from "vue";
 
 import { PaperclipIcon, PlusIcon, XIcon } from "@/design-system/icons";
-import {
-  ALLOWED_ATTACHMENT_EXTENSIONS,
-  MAX_ATTACHMENTS_PER_NOTE,
-} from "@/services/attachments";
+import { ALLOWED_ATTACHMENT_EXTENSIONS } from "@/services/attachments";
 
-import { useAttachments } from "./useAttachments";
+import { formatMegabytes, type AttachmentsController } from "./useAttachments";
 
 interface NoteAttachmentsProps {
-  noteId: string;
+  /** The active note's attachment state, shared with the note's other panel. */
+  controller: AttachmentsController;
   editable: boolean;
 }
 
 const props = defineProps<NoteAttachmentsProps>();
 
-const {
-  attachments,
-  loading,
-  uploading,
-  error,
-  removingId,
-  downloadingId,
-  atLimit,
-  upload,
-  remove,
-  download,
-} = useAttachments(() => props.noteId);
+const attachments = computed(() => props.controller.attachments.value);
+const limits = computed(() => props.controller.limits.value);
+const loading = computed(() => props.controller.loading.value);
+const uploading = computed(() => props.controller.uploading.value);
+const error = computed(() => props.controller.error.value);
+const removingIds = computed(() => props.controller.removingIds.value);
+const downloadingIds = computed(() => props.controller.downloadingIds.value);
+const atLimit = computed(() => props.controller.atLimit.value);
 
 const fileInput = ref<HTMLInputElement | null>(null);
 const accept = ALLOWED_ATTACHMENT_EXTENSIONS.map(
@@ -40,11 +34,15 @@ const visible = computed(
   () => props.editable || attachments.value.length > 0 || error.value !== null,
 );
 
-const hint = computed(() =>
-  atLimit.value
-    ? `This note has the maximum of ${MAX_ATTACHMENTS_PER_NOTE} attachments.`
-    : "Up to 10 MB each. PDF, Office, text, image and archive files.",
-);
+const FILE_TYPES_HINT = "PDF, Office, text, image and archive files.";
+
+const hint = computed(() => {
+  if (limits.value === null) return FILE_TYPES_HINT;
+  if (atLimit.value) {
+    return `This note has the maximum of ${limits.value.maxFilesPerNote} attachments.`;
+  }
+  return `Up to ${formatMegabytes(limits.value.maxFileBytes)} MB each. ${FILE_TYPES_HINT}`;
+});
 
 /** Bytes as `812 B`, `48 KB` or `1.2 MB` (1 KB = 1024 B). */
 function formatSize(bytes: number): string {
@@ -62,7 +60,7 @@ function handleFiles(event: Event) {
   const files = Array.from(input.files ?? []);
   // Clearing the value lets the same file be chosen again.
   input.value = "";
-  if (files.length > 0) void upload(files);
+  if (files.length > 0) void props.controller.upload(files);
 }
 </script>
 
@@ -88,9 +86,9 @@ function handleFiles(event: Event) {
         <button
           class="note-attachments__name"
           type="button"
-          :disabled="downloadingId === attachment.id"
+          :disabled="downloadingIds.has(attachment.id)"
           :title="`Download ${attachment.filename}`"
-          @click="download(attachment)"
+          @click="controller.download(attachment)"
         >
           {{ attachment.filename }}
         </button>
@@ -101,9 +99,9 @@ function handleFiles(event: Event) {
           v-if="editable"
           class="note-attachments__remove"
           type="button"
-          :disabled="removingId === attachment.id"
+          :disabled="removingIds.has(attachment.id)"
           :aria-label="`Remove ${attachment.filename}`"
-          @click="remove(attachment.id)"
+          @click="controller.remove(attachment.id)"
         >
           <XIcon :ariaHidden="true" />
         </button>

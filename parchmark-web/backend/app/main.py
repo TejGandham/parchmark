@@ -198,6 +198,7 @@ async def general_exception_handler(request: Request, exc: Exception):
 app.include_router(auth.router, prefix="/api")
 app.include_router(notes.router, prefix="/api")
 app.include_router(attachments.router, prefix="/api")
+app.include_router(attachments.limits_router, prefix="/api")
 app.include_router(settings.router, prefix="/api")
 app.include_router(artifacts.router, prefix="/api")
 app.include_router(artifact_content.router)

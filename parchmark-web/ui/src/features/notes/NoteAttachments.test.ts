@@ -1,15 +1,18 @@
 import { enableAutoUnmount, flushPromises, mount } from "@vue/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { effectScope, ref, type EffectScope } from "vue";
 
 import { PaperclipIcon } from "@/design-system/icons";
 import type { AttachmentDTO } from "@/services/attachments";
 import { ApiError } from "@/services/http";
 
 import NoteAttachments from "./NoteAttachments.vue";
+import { useAttachments } from "./useAttachments";
 
 enableAutoUnmount(afterEach);
 
 const api = vi.hoisted(() => ({
+  getAttachmentLimits: vi.fn(),
   listAttachments: vi.fn(),
   uploadAttachment: vi.fn(),
   downloadAttachment: vi.fn(),
@@ -20,6 +23,8 @@ vi.mock("@/services/attachments", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/services/attachments")>()),
   ...api,
 }));
+
+const MB = 1024 * 1024;
 
 function dto(id: number, filename: string, size = 812): AttachmentDTO {
   return {
@@ -40,11 +45,19 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
+let scope: EffectScope | undefined;
+
+/** Mount the panel over a real controller for note `n1` (or `noteId`). */
+function mountController(editable: boolean, noteId = ref<string | null>("n1")) {
+  scope = effectScope();
+  const controller = scope.run(() => useAttachments(noteId))!;
+  const wrapper = mount(NoteAttachments, { props: { controller, editable } });
+  return { wrapper, controller, noteId };
+}
+
 async function mountPanel(editable: boolean, list: AttachmentDTO[] = []) {
   api.listAttachments.mockResolvedValue(list);
-  const wrapper = mount(NoteAttachments, {
-    props: { noteId: "n1", editable },
-  });
+  const { wrapper } = mountController(editable);
   await flushPromises();
   return wrapper;
 }
@@ -57,6 +70,9 @@ function chooseFiles(input: HTMLInputElement, files: File[]) {
 }
 
 beforeEach(() => {
+  api.getAttachmentLimits
+    .mockReset()
+    .mockResolvedValue({ maxFileBytes: 10 * MB, maxFilesPerNote: 20 });
   api.listAttachments.mockReset().mockResolvedValue([]);
   api.uploadAttachment.mockReset();
   api.downloadAttachment.mockReset();
@@ -64,6 +80,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  scope?.stop();
+  scope = undefined;
   vi.restoreAllMocks();
 });
 
@@ -77,9 +95,7 @@ describe("NoteAttachments read mode", () => {
 
   it("renders nothing while the list is still loading", async () => {
     api.listAttachments.mockReturnValue(deferred<AttachmentDTO[]>().promise);
-    const wrapper = mount(NoteAttachments, {
-      props: { noteId: "n1", editable: false },
-    });
+    const { wrapper } = mountController(false);
     await flushPromises();
 
     expect(wrapper.find("section").exists()).toBe(false);
@@ -146,15 +162,58 @@ describe("NoteAttachments read mode", () => {
     expect(wrapper.get('[role="alert"]').text()).toBe("Not found");
   });
 
-  it("reloads when the note id changes", async () => {
-    const wrapper = await mountPanel(false, [dto(1, "a.pdf")]);
+  it("follows the controller when its note changes", async () => {
+    api.listAttachments.mockResolvedValue([dto(1, "a.pdf")]);
+    const { wrapper, noteId } = mountController(false);
+    await flushPromises();
+    expect(wrapper.findAll("ul > li")).toHaveLength(1);
     api.listAttachments.mockResolvedValue([]);
 
-    await wrapper.setProps({ noteId: "n2" });
+    noteId.value = "n2";
     await flushPromises();
 
     expect(api.listAttachments).toHaveBeenLastCalledWith("n2");
     expect(wrapper.find("section").exists()).toBe(false);
+  });
+
+  it("disables only the download buttons whose own download is running", async () => {
+    const first = deferred<Blob>();
+    const second = deferred<Blob>();
+    api.downloadAttachment
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise);
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(
+      () => undefined,
+    );
+    Object.defineProperty(URL, "createObjectURL", {
+      configurable: true,
+      value: vi.fn().mockReturnValue("blob:x"),
+    });
+    Object.defineProperty(URL, "revokeObjectURL", {
+      configurable: true,
+      value: vi.fn(),
+    });
+    const wrapper = await mountPanel(false, [
+      dto(1, "a.pdf"),
+      dto(2, "b.pdf"),
+      dto(3, "c.pdf"),
+    ]);
+    const disabled = () =>
+      wrapper
+        .findAll(".note-attachments__name")
+        .map((button) => button.attributes("disabled") !== undefined);
+
+    await wrapper.findAll(".note-attachments__name")[0].trigger("click");
+    await wrapper.findAll(".note-attachments__name")[1].trigger("click");
+    expect(disabled()).toEqual([true, true, false]);
+
+    first.resolve(new Blob(["a"]));
+    await flushPromises();
+    expect(disabled()).toEqual([false, true, false]);
+
+    second.resolve(new Blob(["b"]));
+    await flushPromises();
+    expect(disabled()).toEqual([false, false, false]);
   });
 });
 
@@ -183,9 +242,7 @@ describe("NoteAttachments edit mode", () => {
 
   it("shows no empty-state text while the list is loading", async () => {
     api.listAttachments.mockReturnValue(deferred<AttachmentDTO[]>().promise);
-    const wrapper = mount(NoteAttachments, {
-      props: { noteId: "n1", editable: true },
-    });
+    const { wrapper } = mountController(true);
     await flushPromises();
 
     expect(wrapper.find(".note-attachments__empty").exists()).toBe(false);
@@ -275,28 +332,80 @@ describe("NoteAttachments edit mode", () => {
     );
   });
 
-  it("disables a row's Remove control while it is being removed", async () => {
-    api.deleteAttachment.mockReturnValue(deferred().promise);
-    const wrapper = await mountPanel(true, [dto(1, "a.pdf")]);
+  it("disables only the Remove controls whose own removal is running", async () => {
+    const first = deferred<{ message: string; deleted_id: string }>();
+    const second = deferred<{ message: string; deleted_id: string }>();
+    api.deleteAttachment
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise);
+    const wrapper = await mountPanel(true, [
+      dto(1, "a.pdf"),
+      dto(2, "b.pdf"),
+      dto(3, "c.pdf"),
+    ]);
+    const isDisabled = (name: string) =>
+      wrapper
+        .find(`button[aria-label="Remove ${name}"]`)
+        .attributes("disabled") !== undefined;
 
     await wrapper.get('button[aria-label="Remove a.pdf"]').trigger("click");
+    await wrapper.get('button[aria-label="Remove b.pdf"]').trigger("click");
+    expect([
+      isDisabled("a.pdf"),
+      isDisabled("b.pdf"),
+      isDisabled("c.pdf"),
+    ]).toEqual([true, true, false]);
 
-    expect(
-      wrapper.get('button[aria-label="Remove a.pdf"]').attributes("disabled"),
-    ).toBeDefined();
+    first.resolve({ message: "deleted", deleted_id: "1" });
+    await flushPromises();
+    expect(wrapper.find('button[aria-label="Remove a.pdf"]').exists()).toBe(
+      false,
+    );
+    expect([isDisabled("b.pdf"), isDisabled("c.pdf")]).toEqual([true, false]);
+
+    second.resolve({ message: "deleted", deleted_id: "2" });
+    await flushPromises();
+    expect(wrapper.findAll("ul > li")).toHaveLength(1);
+    expect(isDisabled("c.pdf")).toBe(false);
   });
 
-  it("disables the attach button at the 20-attachment maximum", async () => {
+  it("disables the attach button at the server's per-note maximum", async () => {
+    api.getAttachmentLimits.mockResolvedValue({
+      maxFileBytes: 10 * MB,
+      maxFilesPerNote: 3,
+    });
     const wrapper = await mountPanel(
       true,
-      Array.from({ length: 20 }, (_, index) => dto(index + 1, `f${index}.pdf`)),
+      Array.from({ length: 3 }, (_, index) => dto(index + 1, `f${index}.pdf`)),
     );
 
     expect(
       wrapper.get(".note-attachments__attach").attributes("disabled"),
     ).toBeDefined();
     expect(wrapper.get(".note-attachments__hint").text()).toBe(
-      "This note has the maximum of 20 attachments.",
+      "This note has the maximum of 3 attachments.",
     );
+  });
+
+  it("states the server's size limit in the hint", async () => {
+    api.getAttachmentLimits.mockResolvedValue({
+      maxFileBytes: 2.5 * MB,
+      maxFilesPerNote: 20,
+    });
+    const wrapper = await mountPanel(true);
+
+    expect(wrapper.get(".note-attachments__hint").text()).toBe(
+      "Up to 2.5 MB each. PDF, Office, text, image and archive files.",
+    );
+  });
+
+  it("leaves the size out of the hint while the limits are unknown", async () => {
+    api.getAttachmentLimits.mockRejectedValue(new Error("offline"));
+    const wrapper = await mountPanel(true);
+
+    expect(wrapper.get(".note-attachments__hint").text()).toBe(
+      "PDF, Office, text, image and archive files.",
+    );
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false);
   });
 });

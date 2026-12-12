@@ -3,7 +3,8 @@ Note attachment routes for ParchMark backend API.
 
 These routes (mounted under /api) let the signed-in user upload files to their
 own notes, list them, download them and delete them. Another user's note is a
-404, exactly like a missing one.
+404, exactly like a missing one. ``limits_router`` serves the size and count
+limits in force, so a client can check a file before it uploads it.
 
 The business logic lives in ``app.services.attachment_service``.
 """
@@ -15,11 +16,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.auth.dependencies import get_current_user
 from app.database.database import get_async_db
 from app.models.models import User
-from app.schemas.attachment import AttachmentResponse
+from app.schemas.attachment import AttachmentLimitsResponse, AttachmentResponse
 from app.schemas.schemas import DeleteResponse
 from app.services import attachment_service
 
 router = APIRouter(prefix="/notes/{note_id}/attachments", tags=["attachments"])
+limits_router = APIRouter(prefix="/attachments", tags=["attachments"])
+
+
+@limits_router.get("/limits", response_model=AttachmentLimitsResponse)
+async def attachment_limits(_current_user: User = Depends(get_current_user)) -> AttachmentLimitsResponse:
+    """Return the largest file size and the most files per note this server accepts."""
+    return attachment_service.limits()
 
 
 @router.get("", response_model=list[AttachmentResponse])
@@ -39,7 +47,7 @@ async def upload_attachment(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_async_db),
 ) -> AttachmentResponse:
-    """Attach a file (at most 10 MB, an allowed type, up to 20 per note) to the note."""
+    """Attach a file of an allowed type to the note, within the limits that ``GET /attachments/limits`` reports."""
     return await attachment_service.upload_attachment(db, current_user, note_id, file)
 
 

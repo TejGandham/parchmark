@@ -62,11 +62,15 @@ OIDC_AUDIENCE=parchmark
 OIDC_OPAQUE_TOKEN_PREFIX=           # optional: restrict opaque token format (e.g. "authelia_at_")
 OIDC_DISCOVERY_URL=                 # optional: separate discovery URL (e.g. internal cluster DNS)
 OIDC_USERNAME_CLAIM=preferred_username
+ATTACHMENT_MAX_FILE_MB=50           # optional: largest note attachment in MB (default 50, at most 100)
+ATTACHMENT_MAX_FILES_PER_NOTE=20    # optional: most attachments on one note (default 20)
 ```
 
 The frontend is built with `VITE_API_URL=/api`, so all API calls stay same-origin and Nginx in the frontend image proxies them to the backend. Never commit secrets; rotate `SECRET_KEY` and the DB password periodically (rotating `SECRET_KEY` invalidates all outstanding local JWTs).
 
-Note attachments upload through `/api/` as multipart bodies of up to about 11 MB. The frontend image's Nginx allows 12 MB there; the ingress and any proxy in front of it must allow at least as much, or uploads fail with a 413 before they reach the backend. Attachment bytes are stored in PostgreSQL, so they count toward database size and backups.
+Note attachments upload to `/api/notes/<id>/attachments` as multipart bodies. The frontend image's Nginx allows 102 MB on that route, which is the largest value `ATTACHMENT_MAX_FILE_MB` can take plus the multipart envelope. The ingress and any proxy in front of it must allow the configured file size plus about 1 MB, or uploads fail with a 413 before they reach the backend.
+
+The backend holds each file in memory while it stores or serves it: about three times the file size per transfer in flight, on top of about 90 MB idle. Size the backend pod's memory limit for the configured file size. At the 50 MB default, one transfer needs about 240 MB and two at once about 390 MB. Attachment bytes are stored in PostgreSQL, so they count toward database size and backups.
 
 ## Artifact Content Origin
 

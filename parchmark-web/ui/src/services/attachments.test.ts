@@ -2,10 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   ALLOWED_ATTACHMENT_EXTENSIONS,
-  MAX_ATTACHMENT_BYTES,
-  MAX_ATTACHMENTS_PER_NOTE,
   deleteAttachment,
   downloadAttachment,
+  getAttachmentLimits,
   listAttachments,
   uploadAttachment,
   type AttachmentDTO,
@@ -44,10 +43,8 @@ const attachment: AttachmentDTO = {
   createdAt: "2026-12-01T10:00:00Z",
 };
 
-describe("attachment limits", () => {
-  it("mirror the server limits", () => {
-    expect(MAX_ATTACHMENT_BYTES).toBe(10 * 1024 * 1024);
-    expect(MAX_ATTACHMENTS_PER_NOTE).toBe(20);
+describe("allowed attachment extensions", () => {
+  it("mirror the server's allow-list", () => {
     expect(ALLOWED_ATTACHMENT_EXTENSIONS).toEqual([
       "pdf",
       "doc",
@@ -88,6 +85,23 @@ describe("attachments service", () => {
     resetAuthHooks();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+  });
+
+  it("reads the upload limits with GET /api/attachments/limits", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue(
+        jsonResponse(200, { maxFileBytes: 5242880, maxFilesPerNote: 8 }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await getAttachmentLimits();
+
+    expect(calledUrl(fetchMock)).toMatch(/\/api\/attachments\/limits$/);
+    const init = calledInit(fetchMock);
+    expect(init.method).toBe("GET");
+    expect(headers(init).get("Authorization")).toBe("Bearer access-token");
+    expect(result).toEqual({ maxFileBytes: 5242880, maxFilesPerNote: 8 });
   });
 
   it("lists a note's attachments with GET /api/notes/{id}/attachments", async () => {

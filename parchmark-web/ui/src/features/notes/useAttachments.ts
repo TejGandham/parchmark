@@ -1,21 +1,50 @@
-import { computed, ref, toValue, watch, type MaybeRefOrGetter } from "vue";
+import {
+  computed,
+  ref,
+  toValue,
+  watch,
+  type MaybeRefOrGetter,
+  type Ref,
+} from "vue";
 
 import {
   ALLOWED_ATTACHMENT_EXTENSIONS,
-  MAX_ATTACHMENT_BYTES,
-  MAX_ATTACHMENTS_PER_NOTE,
   deleteAttachment,
   downloadAttachment,
+  getAttachmentLimits,
   listAttachments,
   uploadAttachment,
   type AttachmentDTO,
+  type AttachmentLimitsDTO,
 } from "../../services/attachments";
 import { ApiError } from "../../services/http";
 
-const LIMIT_MESSAGE = `This note already has the maximum of ${MAX_ATTACHMENTS_PER_NOTE} attachments.`;
+/** Statuses the server uses to reject one file; the batch goes on after them. */
+const PER_FILE_REJECTION_STATUSES: readonly number[] = [400, 413, 415];
 
 function errorDetail(caught: unknown): string {
   return caught instanceof ApiError ? caught.detail : String(caught);
+}
+
+/** Bytes as whole megabytes (`10`) or with one decimal (`2.5`); 1 MB = 1048576 B. */
+export function formatMegabytes(bytes: number): string {
+  const megabytes = bytes / (1024 * 1024);
+  return Number.isInteger(megabytes) ? String(megabytes) : megabytes.toFixed(1);
+}
+
+function limitMessage(maxFilesPerNote: number): string {
+  return `This note already has the maximum of ${maxFilesPerNote} attachments.`;
+}
+
+/** A copy of `ids` with `id` added or removed, so a ref holding it changes identity. */
+function withId(ids: ReadonlySet<number>, id: number): ReadonlySet<number> {
+  return new Set(ids).add(id);
+}
+
+function withoutId(ids: ReadonlySet<number>, id: number): ReadonlySet<number> {
+  const next = new Set(ids);
+  next.delete(id);
+  return next;
 }
 
 function extensionOf(filename: string): string | null {
@@ -23,7 +52,10 @@ function extensionOf(filename: string): string | null {
   return dot > 0 ? filename.slice(dot + 1).toLowerCase() : null;
 }
 
-function rejectionFor(file: File): string | null {
+function rejectionFor(
+  file: File,
+  limits: AttachmentLimitsDTO | null,
+): string | null {
   const extension = extensionOf(file.name);
   if (
     extension === null ||
@@ -31,8 +63,11 @@ function rejectionFor(file: File): string | null {
   ) {
     return `"${file.name}" is not an allowed file type.`;
   }
-  if (file.size > MAX_ATTACHMENT_BYTES) {
-    return `"${file.name}" is larger than 10 MB.`;
+  if (file.size === 0) {
+    return `"${file.name}" is empty.`;
+  }
+  if (limits && file.size > limits.maxFileBytes) {
+    return `"${file.name}" is larger than ${formatMegabytes(limits.maxFileBytes)} MB.`;
   }
   return null;
 }
@@ -56,18 +91,34 @@ export function saveBlob(blob: Blob, filename: string): void {
 
 /**
  * Attachments of one note, reloaded whenever `noteId` changes. State is per
- * call: each panel instance owns its list. Every action remembers the note it
- * started on and drops its result when another note has become active since.
+ * call, so every panel showing the same note should share one controller.
+ * The server's upload limits are read once, when the controller is created;
+ * until they arrive (or if they cannot be read) size and count are left to the
+ * server. Every action remembers the note it started on and drops its result
+ * when another note has become active since.
  */
 export function useAttachments(noteId: MaybeRefOrGetter<string | null>) {
   const attachments = ref<AttachmentDTO[]>([]);
+  const limits = ref<AttachmentLimitsDTO | null>(null);
   const loading = ref(false);
   const uploading = ref(false);
   const error = ref<string | null>(null);
-  const removingId = ref<number | null>(null);
-  const downloadingId = ref<number | null>(null);
+  const removingIds: Ref<ReadonlySet<number>> = ref(new Set<number>());
+  const downloadingIds: Ref<ReadonlySet<number>> = ref(new Set<number>());
   const atLimit = computed(
-    () => attachments.value.length >= MAX_ATTACHMENTS_PER_NOTE,
+    () =>
+      limits.value !== null &&
+      attachments.value.length >= limits.value.maxFilesPerNote,
+  );
+
+  getAttachmentLimits().then(
+    (value) => {
+      limits.value = value;
+    },
+    () => {
+      // Without limits the UI skips its own size and count checks and shows
+      // the server's rejection instead.
+    },
   );
 
   // Bumped on every note change; an action whose captured value differs from
@@ -94,8 +145,8 @@ export function useAttachments(noteId: MaybeRefOrGetter<string | null>) {
       error.value = null;
       loading.value = false;
       uploading.value = false;
-      removingId.value = null;
-      downloadingId.value = null;
+      removingIds.value = new Set();
+      downloadingIds.value = new Set();
       if (id) void load(id, generation);
     },
     { immediate: true },
@@ -110,15 +161,18 @@ export function useAttachments(noteId: MaybeRefOrGetter<string | null>) {
     const messages: string[] = [];
     const accepted: File[] = [];
 
+    const currentLimits = limits.value;
     for (const file of files) {
-      const rejection = rejectionFor(file);
+      const rejection = rejectionFor(file, currentLimits);
       if (rejection) {
         messages.push(rejection);
       } else if (
+        currentLimits &&
         attachments.value.length + accepted.length >=
-        MAX_ATTACHMENTS_PER_NOTE
+          currentLimits.maxFilesPerNote
       ) {
-        if (!messages.includes(LIMIT_MESSAGE)) messages.push(LIMIT_MESSAGE);
+        const message = limitMessage(currentLimits.maxFilesPerNote);
+        if (!messages.includes(message)) messages.push(message);
       } else {
         accepted.push(file);
       }
@@ -127,9 +181,22 @@ export function useAttachments(noteId: MaybeRefOrGetter<string | null>) {
     uploading.value = accepted.length > 0;
     try {
       for (const file of accepted) {
-        const created = await uploadAttachment(id, file);
-        if (current !== generation) return;
-        attachments.value = [...attachments.value, created];
+        try {
+          const created = await uploadAttachment(id, file);
+          if (current !== generation) return;
+          attachments.value = [...attachments.value, created];
+        } catch (caught) {
+          // A rejection of this one file is recorded and the batch goes on;
+          // any other failure ends the batch.
+          if (
+            !(caught instanceof ApiError) ||
+            !PER_FILE_REJECTION_STATUSES.includes(caught.status)
+          ) {
+            throw caught;
+          }
+          if (current !== generation) return;
+          messages.push(`"${file.name}": ${caught.detail}`);
+        }
       }
     } catch (caught) {
       if (current !== generation) return;
@@ -149,7 +216,7 @@ export function useAttachments(noteId: MaybeRefOrGetter<string | null>) {
 
     const current = generation;
     error.value = null;
-    removingId.value = attachmentId;
+    removingIds.value = withId(removingIds.value, attachmentId);
     try {
       await deleteAttachment(id, attachmentId);
       if (current !== generation) return;
@@ -159,7 +226,9 @@ export function useAttachments(noteId: MaybeRefOrGetter<string | null>) {
     } catch (caught) {
       if (current === generation) error.value = errorDetail(caught);
     } finally {
-      if (current === generation) removingId.value = null;
+      if (current === generation) {
+        removingIds.value = withoutId(removingIds.value, attachmentId);
+      }
     }
   }
 
@@ -169,27 +238,33 @@ export function useAttachments(noteId: MaybeRefOrGetter<string | null>) {
 
     const current = generation;
     error.value = null;
-    downloadingId.value = attachment.id;
+    downloadingIds.value = withId(downloadingIds.value, attachment.id);
     try {
       const blob = await downloadAttachment(id, attachment.id);
       saveBlob(blob, attachment.filename);
     } catch (caught) {
       if (current === generation) error.value = errorDetail(caught);
     } finally {
-      if (current === generation) downloadingId.value = null;
+      if (current === generation) {
+        downloadingIds.value = withoutId(downloadingIds.value, attachment.id);
+      }
     }
   }
 
   return {
     attachments,
+    limits,
     loading,
     uploading,
     error,
-    removingId,
-    downloadingId,
+    removingIds,
+    downloadingIds,
     atLimit,
     upload,
     remove,
     download,
   };
 }
+
+/** One note's attachment state and actions, shared by every panel that shows the note. */
+export type AttachmentsController = ReturnType<typeof useAttachments>;

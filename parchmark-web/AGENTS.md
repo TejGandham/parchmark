@@ -127,7 +127,7 @@ Notable non-obvious endpoints:
 - `GET /api/health` (DB + version info).
 - `/api/auth/tokens`: create (`POST`, plaintext returned once), list (`GET`), revoke (`DELETE /{token_id}`) personal API tokens.
 - `/api/artifacts`: publish (`POST`), new version (`POST /{id}/versions`), list (`GET`), get (`GET /{id}`), visibility (`POST /{id}/visibility`), delete (`DELETE /{id}`), signed view link (`POST /{id}/view-link`), owner-only raw content (`GET /{id}/content`).
-- `/api/notes/{note_id}/attachments`: list (`GET`), upload (`POST`, multipart field `file`; 10 MB per file, 20 per note, allowlisted extensions), download (`GET /{attachment_id}`, always as an attachment), delete (`DELETE /{attachment_id}`).
+- `/api/notes/{note_id}/attachments`: list (`GET`), upload (`POST`, multipart field `file`; allowlisted extensions, size and per-note count from the settings below), download (`GET /{attachment_id}`, always as an attachment), delete (`DELETE /{attachment_id}`). `GET /api/attachments/limits` returns the limits in force.
 - `GET /a/{slug}`: public, outside `/api`, served on the content origin (`ARTIFACT_CONTENT_ORIGIN`); unlisted artifacts only unless the request carries a signed view link.
 
 ## Environment Variables
@@ -152,6 +152,8 @@ OIDC_AUDIENCE=parchmark
 OIDC_OPAQUE_TOKEN_PREFIX=           # optional: restrict opaque token format (e.g. "authelia_at_")
 OIDC_DISCOVERY_URL=                 # optional: separate URL for discovery (e.g. internal cluster DNS)
 OIDC_USERNAME_CLAIM=preferred_username
+ATTACHMENT_MAX_FILE_MB=50           # optional: largest note attachment in MB (default 50, at most 100)
+ATTACHMENT_MAX_FILES_PER_NOTE=20    # optional: most attachments on one note (default 20)
 ```
 
 ### Build-time (Docker)

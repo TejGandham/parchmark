@@ -17,11 +17,13 @@ export interface DeleteAttachmentResponse {
   deleted_id: string;
 }
 
-/** Largest file the server accepts, in bytes (10 MB). */
-export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
-
-/** Most attachments one note can hold. */
-export const MAX_ATTACHMENTS_PER_NOTE = 20;
+/** Upload limits the server enforces, from `GET /attachments/limits`. */
+export interface AttachmentLimitsDTO {
+  /** Largest file the server accepts, in bytes. */
+  maxFileBytes: number;
+  /** Most attachments one note can hold. */
+  maxFilesPerNote: number;
+}
 
 /**
  * File extensions the server accepts, lower case and without the dot. The
@@ -52,6 +54,11 @@ export const ALLOWED_ATTACHMENT_EXTENSIONS: readonly string[] = [
   "gif",
   "webp",
 ];
+
+/** Read the server's upload limits from `GET /attachments/limits`. */
+export function getAttachmentLimits(): Promise<AttachmentLimitsDTO> {
+  return request<AttachmentLimitsDTO>("/attachments/limits", { method: "GET" });
+}
 
 /** List a note's attachments, oldest first, from `GET /notes/{note_id}/attachments`. */
 export function listAttachments(noteId: string): Promise<AttachmentDTO[]> {

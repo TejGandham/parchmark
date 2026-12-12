@@ -12,3 +12,10 @@ class AttachmentResponse(BaseModel):
     contentType: str = Field(..., description="Content type derived from the filename extension")
     size: int = Field(..., description="File size in bytes")
     createdAt: str = Field(..., description="ISO timestamp when the file was uploaded")
+
+
+class AttachmentLimitsResponse(BaseModel):
+    """The attachment limits in force on this server."""
+
+    maxFileBytes: int = Field(..., description="Largest file a note may carry, in bytes")
+    maxFilesPerNote: int = Field(..., description="Most files one note may hold")

@@ -11,6 +11,8 @@ import { mockNotes } from "@/features/notes/mockNotes";
 import NoteAttachments from "@/features/notes/NoteAttachments.vue";
 import { extractTitle } from "@/features/notes/noteMockHelpers";
 import { useSettings } from "@/features/settings/useSettings";
+import type { AttachmentDTO } from "@/services/attachments";
+import { ApiError } from "@/services/http";
 
 import { resetArtifactRoute } from "@/features/artifacts/useArtifactRoute";
 
@@ -41,6 +43,7 @@ vi.mock("@/services/noteEvents", () => ({
 // The attachments service is mocked so the note pane's attachment panel never
 // reaches the fetch stub, whose "/notes/" routes answer with the notes list.
 const attachmentsMock = vi.hoisted(() => ({
+  getAttachmentLimits: vi.fn(),
   listAttachments: vi.fn(),
   uploadAttachment: vi.fn(),
   downloadAttachment: vi.fn(),
@@ -52,8 +55,35 @@ vi.mock("@/services/attachments", async (importOriginal) => ({
 }));
 
 beforeEach(() => {
+  attachmentsMock.getAttachmentLimits
+    .mockReset()
+    .mockResolvedValue({ maxFileBytes: 10 * 1024 * 1024, maxFilesPerNote: 20 });
   attachmentsMock.listAttachments.mockReset().mockResolvedValue([]);
+  attachmentsMock.uploadAttachment.mockReset();
 });
+
+/** Choose `files` in the edit-mode attachment picker and fire its change event. */
+async function attachFiles(
+  wrapper: ReturnType<typeof mount>,
+  files: File[],
+): Promise<void> {
+  const input = wrapper.get('.note-attachments input[type="file"]');
+  Object.defineProperty(input.element, "files", {
+    configurable: true,
+    value: files,
+  });
+  await input.trigger("change");
+}
+
+function attachmentDeferred() {
+  let resolve!: (value: AttachmentDTO) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<AttachmentDTO>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
 
 // useAuth is mocked with a controllable, reactive isAuthenticated (default
 // false, so the existing unauthenticated tests never start the stream).
@@ -321,23 +351,71 @@ describe("AppShell", () => {
     await flushPromises();
 
     const panel = () => wrapper.getComponent(NoteAttachments);
-    expect(panel().props()).toEqual({
-      noteId: mockNotes[0].id,
-      editable: false,
-    });
+    expect(panel().props("editable")).toBe(false);
+    const controller = panel().props("controller");
     expect(attachmentsMock.listAttachments).toHaveBeenCalledWith(
       mockNotes[0].id,
     );
 
     await wrapper.get('[aria-label="Switch to edit mode"]').trigger("click");
-    expect(panel().props()).toEqual({
-      noteId: mockNotes[0].id,
-      editable: true,
-    });
+    expect(panel().props("editable")).toBe(true);
+    expect(panel().props("controller")).toBe(controller);
     expect(wrapper.find(".note-attachments__attach").exists()).toBe(true);
 
     await wrapper.get('[aria-label="Return to read mode"]').trigger("click");
     expect(panel().props("editable")).toBe(false);
+    expect(panel().props("controller")).toBe(controller);
+    await flushPromises();
+    expect(attachmentsMock.listAttachments).toHaveBeenCalledTimes(1);
+    expect(attachmentsMock.getAttachmentLimits).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows a file in read mode when its upload finishes after leaving edit mode", async () => {
+    const upload = attachmentDeferred();
+    attachmentsMock.uploadAttachment.mockReturnValue(upload.promise);
+    const wrapper = mount(AppShell);
+    await flushPromises();
+
+    await wrapper.get('[aria-label="Switch to edit mode"]').trigger("click");
+    await flushPromises();
+    await attachFiles(wrapper, [new File(["x"], "late.pdf")]);
+    expect(attachmentsMock.uploadAttachment).toHaveBeenCalledTimes(1);
+
+    await wrapper.get('[aria-label="Return to read mode"]').trigger("click");
+    upload.resolve({
+      id: 9,
+      noteId: mockNotes[0].id,
+      filename: "late.pdf",
+      contentType: "application/pdf",
+      size: 1,
+      createdAt: "2026-12-11T00:00:00+00:00",
+    });
+    await flushPromises();
+
+    expect(wrapper.getComponent(NoteAttachments).props("editable")).toBe(false);
+    expect(
+      wrapper.findAll(".note-attachments__name").map((name) => name.text()),
+    ).toEqual(["late.pdf"]);
+  });
+
+  it("shows a failed upload's error in read mode after leaving edit mode", async () => {
+    const upload = attachmentDeferred();
+    attachmentsMock.uploadAttachment.mockReturnValue(upload.promise);
+    const wrapper = mount(AppShell);
+    await flushPromises();
+
+    await wrapper.get('[aria-label="Switch to edit mode"]').trigger("click");
+    await flushPromises();
+    await attachFiles(wrapper, [new File(["x"], "late.pdf")]);
+
+    await wrapper.get('[aria-label="Return to read mode"]').trigger("click");
+    upload.reject(new ApiError(503, "Storage is unavailable"));
+    await flushPromises();
+
+    expect(wrapper.getComponent(NoteAttachments).props("editable")).toBe(false);
+    expect(wrapper.get('.note-attachments [role="alert"]').text()).toBe(
+      "Storage is unavailable",
+    );
   });
 
   it("lists attachments after the note body in read mode and above the editor in edit mode", async () => {

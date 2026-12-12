@@ -13,6 +13,7 @@ import {
   relTime,
   wordCount,
 } from "@/features/notes/noteMockHelpers";
+import { useAttachments } from "@/features/notes/useAttachments";
 import { useNoteEvents } from "@/features/notes/useNoteEvents";
 import { useNotes } from "@/features/notes/useNotes";
 import ArtifactsView from "@/features/artifacts/ArtifactsView.vue";
@@ -151,6 +152,13 @@ const filteredNotes = computed(() => {
 
 const activeNote = computed(
   () => notes.value.find((note) => note.id === activeId.value) ?? null,
+);
+
+// One attachment state for the active note, shared by the edit-mode and
+// read-mode panels, so an upload or removal still running when the mode
+// changes lands in the panel that is shown.
+const attachmentsController = useAttachments(
+  () => activeNote.value?.id ?? null,
 );
 
 const activeTitle = computed(() =>
@@ -455,7 +463,7 @@ function handleNoteMenuAction(id: NoteMenuAction) {
                note body. -->
           <NoteAttachments
             v-if="mode === 'edit'"
-            :noteId="activeNote.id"
+            :controller="attachmentsController"
             :editable="true"
           />
           <NoteEditor
@@ -469,7 +477,10 @@ function handleNoteMenuAction(id: NoteMenuAction) {
           />
           <template v-else>
             <MarkdownProse :markdown="activeNote.content" />
-            <NoteAttachments :noteId="activeNote.id" :editable="false" />
+            <NoteAttachments
+              :controller="attachmentsController"
+              :editable="false"
+            />
           </template>
         </div>
       </section>

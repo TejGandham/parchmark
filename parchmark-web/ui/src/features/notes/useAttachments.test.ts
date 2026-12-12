@@ -8,6 +8,7 @@ import { ApiError } from "@/services/http";
 import { useAttachments } from "./useAttachments";
 
 const api = vi.hoisted(() => ({
+  getAttachmentLimits: vi.fn(),
   listAttachments: vi.fn(),
   uploadAttachment: vi.fn(),
   downloadAttachment: vi.fn(),
@@ -18,6 +19,11 @@ vi.mock("@/services/attachments", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/services/attachments")>()),
   ...api,
 }));
+
+const MB = 1024 * 1024;
+
+/** Limits the mocked server reports unless a test says otherwise. */
+const LIMITS = { maxFileBytes: 4 * MB, maxFilesPerNote: 5 };
 
 function dto(id: number, filename: string, noteId = "n1"): AttachmentDTO {
   return {
@@ -56,6 +62,7 @@ function setup(initial: string | null = "n1") {
 }
 
 beforeEach(() => {
+  api.getAttachmentLimits.mockReset().mockResolvedValue(LIMITS);
   api.listAttachments.mockReset().mockResolvedValue([]);
   api.uploadAttachment.mockReset();
   api.downloadAttachment.mockReset();
@@ -65,6 +72,81 @@ beforeEach(() => {
 afterEach(() => {
   scope?.stop();
   vi.restoreAllMocks();
+});
+
+describe("useAttachments limits", () => {
+  it("reads the server limits once, not on every note change", async () => {
+    const { noteId, limits } = setup();
+    expect(limits.value).toBeNull();
+    await flushPromises();
+
+    expect(limits.value).toEqual(LIMITS);
+    noteId.value = "n2";
+    await flushPromises();
+    noteId.value = null;
+    await flushPromises();
+
+    expect(api.getAttachmentLimits).toHaveBeenCalledTimes(1);
+    expect(limits.value).toEqual(LIMITS);
+  });
+
+  it("leaves the limits unset and shows no error when they cannot be read", async () => {
+    api.getAttachmentLimits.mockRejectedValue(new ApiError(500, "boom"));
+    const { limits, error } = setup();
+    await flushPromises();
+
+    expect(limits.value).toBeNull();
+    expect(error.value).toBeNull();
+  });
+
+  it("is at the limit once the note holds the server's maximum", async () => {
+    api.listAttachments.mockResolvedValue(
+      Array.from({ length: 5 }, (_, index) => dto(index + 1, `f${index}.pdf`)),
+    );
+    const { atLimit } = setup();
+    await flushPromises();
+
+    expect(atLimit.value).toBe(true);
+  });
+
+  it("is never at the limit while the limits are unknown", async () => {
+    api.getAttachmentLimits.mockRejectedValue(new Error("offline"));
+    api.listAttachments.mockResolvedValue(
+      Array.from({ length: 50 }, (_, index) => dto(index + 1, `f${index}.pdf`)),
+    );
+    const { atLimit } = setup();
+    await flushPromises();
+
+    expect(atLimit.value).toBe(false);
+  });
+
+  it("skips no file for size or count while the limits are unknown", async () => {
+    api.getAttachmentLimits.mockRejectedValue(new Error("offline"));
+    api.listAttachments.mockResolvedValue(
+      Array.from({ length: 50 }, (_, index) => dto(index + 1, `f${index}.pdf`)),
+    );
+    api.uploadAttachment.mockResolvedValue(dto(99, "huge.pdf"));
+    const { upload, error } = setup();
+    await flushPromises();
+
+    await upload([file("huge.pdf", 500 * MB)]);
+
+    expect(api.uploadAttachment).toHaveBeenCalledTimes(1);
+    expect(error.value).toBeNull();
+  });
+
+  it("shows the server's detail for a count it rejects while the limits are unknown", async () => {
+    api.getAttachmentLimits.mockRejectedValue(new Error("offline"));
+    api.uploadAttachment.mockRejectedValue(
+      new ApiError(409, "Note has the maximum of 7 attachments"),
+    );
+    const { upload, error } = setup();
+    await flushPromises();
+
+    await upload([file("a.pdf")]);
+
+    expect(error.value).toBe("Note has the maximum of 7 attachments");
+  });
 });
 
 describe("useAttachments loading", () => {
@@ -191,65 +273,122 @@ describe("useAttachments upload", () => {
     );
   });
 
-  it("skips a file larger than 10 MB", async () => {
+  it("skips a file larger than the server's limit, naming it in whole megabytes", async () => {
     const { upload, error } = setup();
     await flushPromises();
 
-    await upload([file("big.pdf", 10 * 1024 * 1024 + 1)]);
+    await upload([file("big.pdf", 4 * MB + 1)]);
 
     expect(api.uploadAttachment).not.toHaveBeenCalled();
-    expect(error.value).toBe('"big.pdf" is larger than 10 MB.');
+    expect(error.value).toBe('"big.pdf" is larger than 4 MB.');
   });
 
-  it("accepts a file of exactly 10 MB", async () => {
+  it("names a fractional size limit with one decimal", async () => {
+    api.getAttachmentLimits.mockResolvedValue({
+      maxFileBytes: 1.5 * MB,
+      maxFilesPerNote: 5,
+    });
+    const { upload, error } = setup();
+    await flushPromises();
+
+    await upload([file("big.pdf", 2 * MB)]);
+
+    expect(error.value).toBe('"big.pdf" is larger than 1.5 MB.');
+  });
+
+  it("accepts a file of exactly the size limit", async () => {
     api.uploadAttachment.mockResolvedValue(dto(2, "edge.pdf"));
     const { upload, error } = setup();
     await flushPromises();
 
-    await upload([file("edge.pdf", 10 * 1024 * 1024)]);
+    await upload([file("edge.pdf", 4 * MB)]);
 
     expect(api.uploadAttachment).toHaveBeenCalledTimes(1);
     expect(error.value).toBeNull();
   });
 
-  it("counts existing attachments and the batch toward the 20-file limit", async () => {
+  it("skips an empty file", async () => {
+    api.uploadAttachment.mockResolvedValue(dto(2, "ok.pdf"));
+    const { upload, error } = setup();
+    await flushPromises();
+
+    await upload([file("blank.pdf", 0), file("ok.pdf")]);
+
+    expect(api.uploadAttachment).toHaveBeenCalledTimes(1);
+    expect(api.uploadAttachment.mock.calls[0][1].name).toBe("ok.pdf");
+    expect(error.value).toBe('"blank.pdf" is empty.');
+  });
+
+  it("counts existing attachments and the batch toward the server's per-note limit", async () => {
     api.listAttachments.mockResolvedValue(
-      Array.from({ length: 19 }, (_, index) => dto(index + 1, `f${index}.pdf`)),
+      Array.from({ length: 4 }, (_, index) => dto(index + 1, `f${index}.pdf`)),
     );
-    api.uploadAttachment.mockResolvedValue(dto(20, "last.pdf"));
+    api.uploadAttachment.mockResolvedValue(dto(5, "last.pdf"));
     const { upload, error, attachments } = setup();
     await flushPromises();
 
     await upload([file("last.pdf"), file("over1.pdf"), file("over2.pdf")]);
 
     expect(api.uploadAttachment).toHaveBeenCalledTimes(1);
-    expect(attachments.value).toHaveLength(20);
+    expect(attachments.value).toHaveLength(5);
     expect(error.value).toBe(
-      "This note already has the maximum of 20 attachments.",
+      "This note already has the maximum of 5 attachments.",
     );
   });
 
-  it("stops the remaining uploads on a server error and shows its detail", async () => {
-    api.uploadAttachment
-      .mockResolvedValueOnce(dto(2, "ok.pdf"))
-      .mockRejectedValueOnce(new ApiError(413, "File is larger than 10 MB"));
-    const { upload, error, attachments, uploading } = setup();
-    await flushPromises();
+  it.each([400, 413, 415])(
+    "names a file the server rejects with %i and uploads the rest",
+    async (status) => {
+      api.uploadAttachment
+        .mockRejectedValueOnce(new ApiError(status, "Rejected"))
+        .mockResolvedValueOnce(dto(2, "ok.pdf"));
+      const { upload, error, attachments, uploading } = setup();
+      await flushPromises();
 
-    await upload([
-      file("bad.exe"),
-      file("ok.pdf"),
-      file("fails.pdf"),
-      file("never.pdf"),
-    ]);
+      await upload([file("bad.exe"), file("fails.pdf"), file("ok.pdf")]);
 
-    expect(api.uploadAttachment).toHaveBeenCalledTimes(2);
-    expect(attachments.value.map((item) => item.filename)).toEqual(["ok.pdf"]);
-    expect(uploading.value).toBe(false);
-    expect(error.value).toBe(
-      '"bad.exe" is not an allowed file type. File is larger than 10 MB',
-    );
-  });
+      expect(api.uploadAttachment).toHaveBeenCalledTimes(2);
+      expect(attachments.value.map((item) => item.filename)).toEqual([
+        "ok.pdf",
+      ]);
+      expect(uploading.value).toBe(false);
+      expect(error.value).toBe(
+        '"bad.exe" is not an allowed file type. "fails.pdf": Rejected',
+      );
+    },
+  );
+
+  it.each([
+    ["a 409", new ApiError(409, "Note is full")],
+    ["a 401", new ApiError(401, "Not authenticated")],
+    ["a 5xx", new ApiError(503, "Unavailable")],
+    ["a network failure", new ApiError(0, "Failed to fetch")],
+  ])(
+    "stops the remaining uploads on %s and shows its detail",
+    async (_label, failure) => {
+      api.uploadAttachment
+        .mockResolvedValueOnce(dto(2, "ok.pdf"))
+        .mockRejectedValueOnce(failure);
+      const { upload, error, attachments, uploading } = setup();
+      await flushPromises();
+
+      await upload([
+        file("bad.exe"),
+        file("ok.pdf"),
+        file("fails.pdf"),
+        file("never.pdf"),
+      ]);
+
+      expect(api.uploadAttachment).toHaveBeenCalledTimes(2);
+      expect(attachments.value.map((item) => item.filename)).toEqual([
+        "ok.pdf",
+      ]);
+      expect(uploading.value).toBe(false);
+      expect(error.value).toBe(
+        `"bad.exe" is not an allowed file type. ${failure.detail}`,
+      );
+    },
+  );
 
   it("turns a non-API failure into a message", async () => {
     api.uploadAttachment.mockRejectedValueOnce(new Error("offline"));
@@ -323,30 +462,58 @@ describe("useAttachments remove", () => {
     api.listAttachments.mockResolvedValue([dto(1, "a.pdf"), dto(2, "b.pdf")]);
     const removal = deferred<{ message: string; deleted_id: string }>();
     api.deleteAttachment.mockReturnValue(removal.promise);
-    const { remove, attachments, removingId } = setup();
+    const { remove, attachments, removingIds } = setup();
     await flushPromises();
 
     const pending = remove(1);
-    expect(removingId.value).toBe(1);
+    expect([...removingIds.value]).toEqual([1]);
     removal.resolve({ message: "deleted", deleted_id: "1" });
     await pending;
 
     expect(api.deleteAttachment).toHaveBeenCalledWith("n1", 1);
     expect(attachments.value.map((item) => item.id)).toEqual([2]);
-    expect(removingId.value).toBeNull();
+    expect(removingIds.value.size).toBe(0);
+  });
+
+  it("tracks overlapping removals separately", async () => {
+    api.listAttachments.mockResolvedValue([
+      dto(1, "a.pdf"),
+      dto(2, "b.pdf"),
+      dto(3, "c.pdf"),
+    ]);
+    const first = deferred<{ message: string; deleted_id: string }>();
+    const second = deferred<{ message: string; deleted_id: string }>();
+    api.deleteAttachment
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise);
+    const { remove, attachments, removingIds } = setup();
+    await flushPromises();
+
+    const pendingFirst = remove(1);
+    const pendingSecond = remove(2);
+    expect([...removingIds.value].sort()).toEqual([1, 2]);
+
+    first.resolve({ message: "deleted", deleted_id: "1" });
+    await pendingFirst;
+    expect([...removingIds.value]).toEqual([2]);
+
+    second.resolve({ message: "deleted", deleted_id: "2" });
+    await pendingSecond;
+    expect(removingIds.value.size).toBe(0);
+    expect(attachments.value.map((item) => item.id)).toEqual([3]);
   });
 
   it("keeps the row and shows the detail when delete fails", async () => {
     api.listAttachments.mockResolvedValue([dto(1, "a.pdf")]);
     api.deleteAttachment.mockRejectedValue(new ApiError(404, "Not found"));
-    const { remove, attachments, error, removingId } = setup();
+    const { remove, attachments, error, removingIds } = setup();
     await flushPromises();
 
     await remove(1);
 
     expect(attachments.value).toHaveLength(1);
     expect(error.value).toBe("Not found");
-    expect(removingId.value).toBeNull();
+    expect(removingIds.value.size).toBe(0);
   });
 
   it("ignores a delete result for a note that is no longer active", async () => {
@@ -401,11 +568,11 @@ describe("useAttachments download", () => {
   it("fetches the blob and saves it under the attachment's filename", async () => {
     const blob = new Blob(["bytes"]);
     api.downloadAttachment.mockResolvedValue(blob);
-    const { download, downloadingId } = setup();
+    const { download, downloadingIds } = setup();
     await flushPromises();
 
     const pending = download(dto(4, "Résumé final.pdf"));
-    expect(downloadingId.value).toBe(4);
+    expect([...downloadingIds.value]).toEqual([4]);
     await pending;
 
     expect(api.downloadAttachment).toHaveBeenCalledWith("n1", 4);
@@ -415,19 +582,45 @@ describe("useAttachments download", () => {
     expect(clicked[0].getAttribute("href")).toBe("blob:attachment");
     expect(clicked[0].isConnected).toBe(false);
     expect(revokeObjectURL).toHaveBeenCalledWith("blob:attachment");
-    expect(downloadingId.value).toBeNull();
+    expect(downloadingIds.value.size).toBe(0);
+  });
+
+  it("tracks overlapping downloads separately", async () => {
+    const first = deferred<Blob>();
+    const second = deferred<Blob>();
+    api.downloadAttachment
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise);
+    const { download, downloadingIds } = setup();
+    await flushPromises();
+
+    const pendingFirst = download(dto(4, "a.pdf"));
+    const pendingSecond = download(dto(5, "b.pdf"));
+    expect([...downloadingIds.value].sort()).toEqual([4, 5]);
+
+    first.resolve(new Blob(["a"]));
+    await pendingFirst;
+    expect([...downloadingIds.value]).toEqual([5]);
+
+    second.resolve(new Blob(["b"]));
+    await pendingSecond;
+    expect(downloadingIds.value.size).toBe(0);
+    expect(clicked.map((anchor) => anchor.download)).toEqual([
+      "a.pdf",
+      "b.pdf",
+    ]);
   });
 
   it("shows the detail when the download fails", async () => {
     api.downloadAttachment.mockRejectedValue(new ApiError(404, "Not found"));
-    const { download, error, downloadingId } = setup();
+    const { download, error, downloadingIds } = setup();
     await flushPromises();
 
     await download(dto(4, "a.pdf"));
 
     expect(error.value).toBe("Not found");
     expect(clicked).toHaveLength(0);
-    expect(downloadingId.value).toBeNull();
+    expect(downloadingIds.value.size).toBe(0);
   });
 
   it("does nothing without a note id", async () => {

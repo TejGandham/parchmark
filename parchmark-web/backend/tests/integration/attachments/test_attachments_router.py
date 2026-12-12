@@ -1,7 +1,7 @@
 """
 Integration tests for the note attachment endpoints under /api/notes/{note_id}/attachments.
 
-Covers upload validation (type, size, filename, per-note count), listing, download
+Covers upload validation (type, size, filename, per-note count), the limits route, listing, download
 bytes and headers, deletion, authentication, cross-user isolation, cascades on note
 and account deletion, and that metadata queries never read the stored bytes.
 """
@@ -17,12 +17,14 @@ from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.engine import Engine
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
+from app import attachment_settings
 from app.auth.auth import create_access_token, get_password_hash
 from app.models.models import Note, User
 from app.models.note_attachment import NoteAttachment
-from app.services.attachment_service import MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS_PER_NOTE
 
 NOTE_ID = "test-note-1"
+LIMITS_URL = "/api/attachments/limits"
+MB = 1024 * 1024
 PDF_BYTES = b"%PDF-1.7\n" + bytes(range(256)) * 4
 
 
@@ -139,16 +141,20 @@ class TestUpload:
         assert response.json()["detail"] == "File type not allowed"
         assert _attachment_count(test_db_engine) == 0
 
-    def test_file_at_the_cap_is_accepted(self, client: TestClient, auth_headers, sample_note):
-        data = _uploaded(client, auth_headers, filename="big.zip", data=b"a" * MAX_ATTACHMENT_BYTES)
+    def test_file_at_the_cap_is_accepted(self, client: TestClient, auth_headers, sample_note, monkeypatch):
+        monkeypatch.setattr(attachment_settings, "MAX_FILE_MB", 2)
 
-        assert data["size"] == MAX_ATTACHMENT_BYTES
+        data = _uploaded(client, auth_headers, filename="big.zip", data=b"a" * (2 * MB))
 
-    def test_file_over_the_cap_is_413(self, client: TestClient, auth_headers, sample_note, test_db_engine):
-        response = _upload(client, auth_headers, filename="big.zip", data=b"a" * (MAX_ATTACHMENT_BYTES + 1))
+        assert data["size"] == 2 * MB
+
+    def test_file_over_the_cap_is_413(self, client: TestClient, auth_headers, sample_note, test_db_engine, monkeypatch):
+        monkeypatch.setattr(attachment_settings, "MAX_FILE_MB", 2)
+
+        response = _upload(client, auth_headers, filename="big.zip", data=b"a" * (2 * MB + 1))
 
         assert response.status_code == status.HTTP_413_CONTENT_TOO_LARGE
-        assert response.json()["detail"] == "File is larger than 10 MB"
+        assert response.json()["detail"] == "File is larger than 2 MB"
         assert _attachment_count(test_db_engine) == 0
 
     def test_empty_file_is_400(self, client: TestClient, auth_headers, sample_note):
@@ -192,15 +198,18 @@ class TestUpload:
         assert first["id"] != second["id"]
         assert first["filename"] == second["filename"]
 
-    def test_twenty_first_attachment_is_409(self, client: TestClient, auth_headers, sample_note, test_db_engine):
-        for i in range(MAX_ATTACHMENTS_PER_NOTE):
+    def test_attachment_past_the_per_note_limit_is_409(
+        self, client: TestClient, auth_headers, sample_note, test_db_engine, monkeypatch
+    ):
+        monkeypatch.setattr(attachment_settings, "MAX_FILES_PER_NOTE", 3)
+        for i in range(3):
             _uploaded(client, auth_headers, filename=f"f{i}.txt", data=b"x")
 
         response = _upload(client, auth_headers, filename="one-more.txt", data=b"x")
 
         assert response.status_code == status.HTTP_409_CONFLICT
-        assert response.json()["detail"] == "A note can have at most 20 attachments"
-        assert _attachment_count(test_db_engine) == MAX_ATTACHMENTS_PER_NOTE
+        assert response.json()["detail"] == "A note can have at most 3 attachments"
+        assert _attachment_count(test_db_engine) == 3
 
     def test_upload_to_unknown_note_is_404(self, client: TestClient, auth_headers, sample_note):
         response = _upload(client, auth_headers, note_id="missing-note")
@@ -212,6 +221,22 @@ class TestUpload:
         response = client.post(_url(), headers=auth_headers, data={"other": "x"})
 
         assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+
+
+class TestLimits:
+    def test_limits_report_the_settings(self, client: TestClient, auth_headers, monkeypatch):
+        monkeypatch.setattr(attachment_settings, "MAX_FILE_MB", 25)
+        monkeypatch.setattr(attachment_settings, "MAX_FILES_PER_NOTE", 7)
+
+        response = client.get(LIMITS_URL, headers=auth_headers)
+
+        assert response.status_code == status.HTTP_200_OK
+        assert response.json() == {"maxFileBytes": 25 * MB, "maxFilesPerNote": 7}
+
+    def test_limits_require_credentials(self, client: TestClient):
+        response = client.get(LIMITS_URL)
+
+        assert response.status_code == status.HTTP_401_UNAUTHORIZED
 
 
 class TestList:
