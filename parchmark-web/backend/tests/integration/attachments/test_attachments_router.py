@@ -1,0 +1,475 @@
+"""
+Integration tests for the note attachment endpoints under /api/notes/{note_id}/attachments.
+
+Covers upload validation (type, size, filename, per-note count), listing, download
+bytes and headers, deletion, authentication, cross-user isolation, cascades on note
+and account deletion, and that metadata queries never read the stored bytes.
+"""
+
+from collections.abc import Iterator
+from datetime import timedelta
+
+import pytest
+from fastapi import status
+from fastapi.testclient import TestClient
+from sqlalchemy import event, select, text
+from sqlalchemy import inspect as sa_inspect
+from sqlalchemy.engine import Engine
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+
+from app.auth.auth import create_access_token, get_password_hash
+from app.models.models import Note, User
+from app.models.note_attachment import NoteAttachment
+from app.services.attachment_service import MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS_PER_NOTE
+
+NOTE_ID = "test-note-1"
+PDF_BYTES = b"%PDF-1.7\n" + bytes(range(256)) * 4
+
+
+def _url(note_id: str = NOTE_ID, attachment_id: int | str | None = None) -> str:
+    base = f"/api/notes/{note_id}/attachments"
+    return base if attachment_id is None else f"{base}/{attachment_id}"
+
+
+def _upload(
+    client: TestClient,
+    headers: dict[str, str],
+    filename: str = "report.pdf",
+    data: bytes = PDF_BYTES,
+    content_type: str = "application/octet-stream",
+    note_id: str = NOTE_ID,
+):
+    return client.post(_url(note_id), headers=headers, files={"file": (filename, data, content_type)})
+
+
+def _uploaded(client: TestClient, headers: dict[str, str], **kwargs) -> dict:
+    response = _upload(client, headers, **kwargs)
+    assert response.status_code == status.HTTP_201_CREATED, response.text
+    return response.json()
+
+
+def _attachment_count(engine: Engine) -> int:
+    with engine.connect() as conn:
+        return conn.execute(text("SELECT count(*) FROM note_attachments")).scalar_one()
+
+
+@pytest.fixture
+async def other_user_headers(test_db_session: AsyncSession) -> dict[str, str]:
+    """Bearer headers for a second user who owns note other-note-1."""
+    user = User(username="otheruser", password_hash=get_password_hash("otherpass123"))
+    test_db_session.add(user)
+    await test_db_session.commit()
+    test_db_session.add(Note(id="other-note-1", user_id=user.id, title="Other", content="# Other"))
+    await test_db_session.commit()
+    token = create_access_token(data={"sub": "otheruser"}, expires_delta=timedelta(minutes=30))
+    return {"Authorization": f"Bearer {token}"}
+
+
+@pytest.fixture
+def second_note(sample_note: Note, test_db_engine: Engine) -> str:
+    """A second note owned by the sample user."""
+    with test_db_engine.begin() as conn:
+        conn.execute(
+            text("INSERT INTO notes (id, user_id, title, content) VALUES ('test-note-2', :uid, 'Two', '# Two')"),
+            {"uid": sample_note.user_id},
+        )
+    return "test-note-2"
+
+
+@pytest.fixture
+def captured_sql(test_async_db_engine: AsyncEngine) -> Iterator[list[str]]:
+    """Every SQL statement the app runs while the fixture is active."""
+    statements: list[str] = []
+
+    def _capture(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    target = test_async_db_engine.sync_engine
+    event.listen(target, "before_cursor_execute", _capture)
+    try:
+        yield statements
+    finally:
+        event.remove(target, "before_cursor_execute", _capture)
+
+
+class TestUpload:
+    def test_upload_returns_metadata(self, client: TestClient, auth_headers, sample_note):
+        data = _uploaded(client, auth_headers)
+
+        assert set(data) == {"id", "noteId", "filename", "contentType", "size", "createdAt"}
+        assert isinstance(data["id"], int)
+        assert data["noteId"] == NOTE_ID
+        assert data["filename"] == "report.pdf"
+        assert data["contentType"] == "application/pdf"
+        assert data["size"] == len(PDF_BYTES)
+        assert "T" in data["createdAt"]
+
+    def test_client_content_type_is_ignored(self, client: TestClient, auth_headers, sample_note):
+        data = _uploaded(client, auth_headers, filename="notes.txt", data=b"hello", content_type="text/html")
+
+        assert data["contentType"] == "text/plain"
+
+    @pytest.mark.parametrize(
+        ("filename", "expected_type"),
+        [
+            ("Scan.PDF", "application/pdf"),
+            ("photo.JPEG", "image/jpeg"),
+            ("sheet.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+            ("archive.tar.gz", "application/gzip"),
+            ("readme.md", "text/markdown"),
+            ("data.csv", "text/csv"),
+            ("pic.webp", "image/webp"),
+        ],
+    )
+    def test_allowed_extensions_map_to_fixed_types(
+        self, client: TestClient, auth_headers, sample_note, filename: str, expected_type: str
+    ):
+        data = _uploaded(client, auth_headers, filename=filename, data=b"x")
+
+        assert data["contentType"] == expected_type
+
+    @pytest.mark.parametrize(
+        "filename",
+        ["page.html", "page.htm", "image.svg", "script.js", "setup.exe", "README", "trailingdot.", "PAGE.HTML"],
+    )
+    def test_disallowed_type_is_415(self, client: TestClient, auth_headers, sample_note, test_db_engine, filename: str):
+        response = _upload(client, auth_headers, filename=filename, content_type="application/pdf")
+
+        assert response.status_code == status.HTTP_415_UNSUPPORTED_MEDIA_TYPE
+        assert response.json()["detail"] == "File type not allowed"
+        assert _attachment_count(test_db_engine) == 0
+
+    def test_file_at_the_cap_is_accepted(self, client: TestClient, auth_headers, sample_note):
+        data = _uploaded(client, auth_headers, filename="big.zip", data=b"a" * MAX_ATTACHMENT_BYTES)
+
+        assert data["size"] == MAX_ATTACHMENT_BYTES
+
+    def test_file_over_the_cap_is_413(self, client: TestClient, auth_headers, sample_note, test_db_engine):
+        response = _upload(client, auth_headers, filename="big.zip", data=b"a" * (MAX_ATTACHMENT_BYTES + 1))
+
+        assert response.status_code == status.HTTP_413_CONTENT_TOO_LARGE
+        assert response.json()["detail"] == "File is larger than 10 MB"
+        assert _attachment_count(test_db_engine) == 0
+
+    def test_empty_file_is_400(self, client: TestClient, auth_headers, sample_note):
+        response = _upload(client, auth_headers, data=b"")
+
+        assert response.status_code == status.HTTP_400_BAD_REQUEST
+        assert response.json()["detail"] == "File is empty"
+
+    @pytest.mark.parametrize("filename", ["   ", "folder/", "../"])
+    def test_blank_filename_is_400(self, client: TestClient, auth_headers, sample_note, filename: str):
+        response = _upload(client, auth_headers, filename=filename)
+
+        assert response.status_code == status.HTTP_400_BAD_REQUEST
+        assert response.json()["detail"] == "Filename is required"
+
+    def test_long_filename_is_400(self, client: TestClient, auth_headers, sample_note):
+        response = _upload(client, auth_headers, filename="a" * 252 + ".pdf")
+
+        assert response.status_code == status.HTTP_400_BAD_REQUEST
+        assert response.json()["detail"] == "Filename is too long"
+
+    def test_filename_of_exactly_255_characters_is_accepted(self, client: TestClient, auth_headers, sample_note):
+        name = "a" * 251 + ".pdf"
+
+        assert _uploaded(client, auth_headers, filename=name)["filename"] == name
+
+    @pytest.mark.parametrize(
+        ("raw", "clean"),
+        [
+            ("../../etc/report.pdf", "report.pdf"),
+            ("  spaced name.pdf  ", "spaced name.pdf"),
+        ],
+    )
+    def test_filename_is_sanitized(self, client: TestClient, auth_headers, sample_note, raw: str, clean: str):
+        assert _uploaded(client, auth_headers, filename=raw)["filename"] == clean
+
+    def test_duplicate_filenames_are_allowed(self, client: TestClient, auth_headers, sample_note):
+        first = _uploaded(client, auth_headers)
+        second = _uploaded(client, auth_headers)
+
+        assert first["id"] != second["id"]
+        assert first["filename"] == second["filename"]
+
+    def test_twenty_first_attachment_is_409(self, client: TestClient, auth_headers, sample_note, test_db_engine):
+        for i in range(MAX_ATTACHMENTS_PER_NOTE):
+            _uploaded(client, auth_headers, filename=f"f{i}.txt", data=b"x")
+
+        response = _upload(client, auth_headers, filename="one-more.txt", data=b"x")
+
+        assert response.status_code == status.HTTP_409_CONFLICT
+        assert response.json()["detail"] == "A note can have at most 20 attachments"
+        assert _attachment_count(test_db_engine) == MAX_ATTACHMENTS_PER_NOTE
+
+    def test_upload_to_unknown_note_is_404(self, client: TestClient, auth_headers, sample_note):
+        response = _upload(client, auth_headers, note_id="missing-note")
+
+        assert response.status_code == status.HTTP_404_NOT_FOUND
+        assert response.json()["detail"] == "Note not found"
+
+    def test_missing_file_field_is_422(self, client: TestClient, auth_headers, sample_note):
+        response = client.post(_url(), headers=auth_headers, data={"other": "x"})
+
+        assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+
+
+class TestList:
+    def test_empty_list(self, client: TestClient, auth_headers, sample_note):
+        response = client.get(_url(), headers=auth_headers)
+
+        assert response.status_code == status.HTTP_200_OK
+        assert response.json() == []
+
+    def test_list_is_ordered_by_creation(self, client: TestClient, auth_headers, sample_note, test_db_engine):
+        ids = [_uploaded(client, auth_headers, filename=f"{n}.txt", data=b"x")["id"] for n in ("c", "a", "b")]
+        # Same created_at for the last two: id breaks the tie.
+        with test_db_engine.begin() as conn:
+            conn.execute(
+                text("UPDATE note_attachments SET created_at = '2030-01-01T00:00:00Z' WHERE id = :id"), {"id": ids[0]}
+            )
+            conn.execute(
+                text("UPDATE note_attachments SET created_at = '2020-01-01T00:00:00Z' WHERE id = ANY(:ids)"),
+                {"ids": ids[1:]},
+            )
+
+        listed = client.get(_url(), headers=auth_headers).json()
+
+        assert [item["id"] for item in listed] == [ids[1], ids[2], ids[0]]
+        assert [item["filename"] for item in listed] == ["a.txt", "b.txt", "c.txt"]
+
+    def test_list_only_returns_this_notes_attachments(self, client: TestClient, auth_headers, second_note):
+        _uploaded(client, auth_headers, filename="one.txt", data=b"1")
+        _uploaded(client, auth_headers, filename="two.txt", data=b"2", note_id=second_note)
+
+        listed = client.get(_url(), headers=auth_headers).json()
+
+        assert [item["filename"] for item in listed] == ["one.txt"]
+
+    def test_list_unknown_note_is_404(self, client: TestClient, auth_headers, sample_note):
+        response = client.get(_url("missing-note"), headers=auth_headers)
+
+        assert response.status_code == status.HTTP_404_NOT_FOUND
+        assert response.json()["detail"] == "Note not found"
+
+    def test_metadata_queries_never_select_the_data_column(
+        self, client: TestClient, auth_headers, sample_note, captured_sql: list[str]
+    ):
+        _uploaded(client, auth_headers)
+        client.get(_url(), headers=auth_headers)
+
+        selects = [s for s in captured_sql if s.lstrip().upper().startswith("SELECT") and "note_attachments" in s]
+        assert selects, captured_sql
+        assert not [s for s in selects if "note_attachments.data" in s]
+
+    def test_data_column_is_deferred_on_the_model(self):
+        assert sa_inspect(NoteAttachment).column_attrs["data"].deferred is True
+        assert "note_attachments.data" not in str(select(NoteAttachment))
+
+
+class TestDownload:
+    def test_download_round_trips_bytes_with_safe_headers(self, client: TestClient, auth_headers, sample_note):
+        attachment = _uploaded(client, auth_headers)
+
+        response = client.get(_url(attachment_id=attachment["id"]), headers=auth_headers)
+
+        assert response.status_code == status.HTTP_200_OK
+        assert response.content == PDF_BYTES
+        assert response.headers["content-type"] == "application/pdf"
+        assert (
+            response.headers["content-disposition"]
+            == "attachment; filename=\"report.pdf\"; filename*=UTF-8''report.pdf"
+        )
+        assert response.headers["x-content-type-options"] == "nosniff"
+        assert response.headers["cache-control"] == "private, no-store"
+        assert response.headers["content-length"] == str(len(PDF_BYTES))
+
+    def test_text_types_are_served_without_a_charset(self, client: TestClient, auth_headers, sample_note):
+        attachment = _uploaded(client, auth_headers, filename="a.txt", data=b"plain")
+
+        response = client.get(_url(attachment_id=attachment["id"]), headers=auth_headers)
+
+        assert response.headers["content-type"] == "text/plain"
+
+    def test_non_ascii_filename(self, client: TestClient, auth_headers, sample_note):
+        attachment = _uploaded(client, auth_headers, filename="résumé 履歴.pdf")
+
+        response = client.get(_url(attachment_id=attachment["id"]), headers=auth_headers)
+
+        assert attachment["filename"] == "résumé 履歴.pdf"
+        assert response.headers["content-disposition"] == (
+            "attachment; filename=\"r_sum_ __.pdf\"; filename*=UTF-8''r%C3%A9sum%C3%A9%20%E5%B1%A5%E6%AD%B4.pdf"
+        )
+
+    def test_quote_and_backslash_in_filename(self, client: TestClient, auth_headers, sample_note, test_db_engine):
+        # Multipart clients percent-encode quotes in filenames, so the row is written directly.
+        with test_db_engine.begin() as conn:
+            attachment_id = conn.execute(
+                text(
+                    "INSERT INTO note_attachments (note_id, filename, content_type, size_bytes, data) "
+                    "VALUES (:note_id, :filename, 'text/plain', 1, :data) RETURNING id"
+                ),
+                {"note_id": NOTE_ID, "filename": 'say "hi"\\x.txt', "data": b"q"},
+            ).scalar_one()
+
+        response = client.get(_url(attachment_id=attachment_id), headers=auth_headers)
+
+        assert response.status_code == status.HTTP_200_OK
+        assert response.content == b"q"
+        assert response.headers["content-disposition"] == (
+            "attachment; filename=\"say _hi__x.txt\"; filename*=UTF-8''say%20%22hi%22%5Cx.txt"
+        )
+
+    def test_unknown_attachment_is_404(self, client: TestClient, auth_headers, sample_note):
+        response = client.get(_url(attachment_id=999999), headers=auth_headers)
+
+        assert response.status_code == status.HTTP_404_NOT_FOUND
+        assert response.json()["detail"] == "Attachment not found"
+
+    def test_unknown_note_is_note_404(self, client: TestClient, auth_headers, sample_note):
+        attachment = _uploaded(client, auth_headers)
+
+        response = client.get(_url("missing-note", attachment["id"]), headers=auth_headers)
+
+        assert response.status_code == status.HTTP_404_NOT_FOUND
+        assert response.json()["detail"] == "Note not found"
+
+    def test_attachment_under_a_different_note_is_404(self, client: TestClient, auth_headers, second_note):
+        attachment = _uploaded(client, auth_headers)
+
+        response = client.get(_url(second_note, attachment["id"]), headers=auth_headers)
+
+        assert response.status_code == status.HTTP_404_NOT_FOUND
+        assert response.json()["detail"] == "Attachment not found"
+
+
+class TestDelete:
+    def test_delete_removes_the_attachment(self, client: TestClient, auth_headers, sample_note, test_db_engine):
+        keep = _uploaded(client, auth_headers, filename="keep.txt", data=b"k")
+        drop = _uploaded(client, auth_headers, filename="drop.txt", data=b"d")
+
+        response = client.delete(_url(attachment_id=drop["id"]), headers=auth_headers)
+
+        assert response.status_code == status.HTTP_200_OK
+        assert response.json() == {"message": "Attachment deleted successfully", "deleted_id": str(drop["id"])}
+        assert [item["id"] for item in client.get(_url(), headers=auth_headers).json()] == [keep["id"]]
+        assert client.get(_url(attachment_id=drop["id"]), headers=auth_headers).status_code == 404
+
+    def test_delete_unknown_attachment_is_404(self, client: TestClient, auth_headers, sample_note):
+        response = client.delete(_url(attachment_id=999999), headers=auth_headers)
+
+        assert response.status_code == status.HTTP_404_NOT_FOUND
+        assert response.json()["detail"] == "Attachment not found"
+
+    def test_delete_under_a_different_note_is_404(self, client: TestClient, auth_headers, second_note, test_db_engine):
+        attachment = _uploaded(client, auth_headers)
+
+        response = client.delete(_url(second_note, attachment["id"]), headers=auth_headers)
+
+        assert response.status_code == status.HTTP_404_NOT_FOUND
+        assert response.json()["detail"] == "Attachment not found"
+        assert _attachment_count(test_db_engine) == 1
+
+    def test_delete_under_unknown_note_is_note_404(self, client: TestClient, auth_headers, sample_note):
+        attachment = _uploaded(client, auth_headers)
+
+        response = client.delete(_url("missing-note", attachment["id"]), headers=auth_headers)
+
+        assert response.status_code == status.HTTP_404_NOT_FOUND
+        assert response.json()["detail"] == "Note not found"
+
+
+ROUTES = [
+    ("GET", _url()),
+    ("POST", _url()),
+    ("GET", _url(attachment_id=1)),
+    ("DELETE", _url(attachment_id=1)),
+]
+
+
+class TestAuthAndIsolation:
+    @pytest.mark.parametrize(("method", "url"), ROUTES)
+    def test_every_route_requires_credentials(self, client: TestClient, sample_note, method: str, url: str):
+        files = {"file": ("a.txt", b"x", "text/plain")} if method == "POST" else None
+
+        response = client.request(method, url, files=files)
+
+        assert response.status_code == status.HTTP_401_UNAUTHORIZED
+
+    def test_other_user_gets_the_same_404_on_every_route(
+        self, client: TestClient, auth_headers, sample_note, other_user_headers, test_db_engine
+    ):
+        attachment = _uploaded(client, auth_headers)
+        attachment_url = _url(attachment_id=attachment["id"])
+        unknown_note = _url("missing-note")
+
+        responses = [
+            client.get(_url(), headers=other_user_headers),
+            _upload(client, other_user_headers),
+            client.get(attachment_url, headers=other_user_headers),
+            client.delete(attachment_url, headers=other_user_headers),
+        ]
+        missing = client.get(unknown_note, headers=other_user_headers)
+
+        for response in responses:
+            assert response.status_code == status.HTTP_404_NOT_FOUND
+            assert response.json()["detail"] == missing.json()["detail"] == "Note not found"
+        assert _attachment_count(test_db_engine) == 1
+
+    def test_attachment_id_under_the_other_users_own_note_is_404(
+        self, client: TestClient, auth_headers, sample_note, other_user_headers
+    ):
+        attachment = _uploaded(client, auth_headers)
+
+        get = client.get(_url("other-note-1", attachment["id"]), headers=other_user_headers)
+        delete = client.delete(_url("other-note-1", attachment["id"]), headers=other_user_headers)
+
+        assert get.status_code == delete.status_code == status.HTTP_404_NOT_FOUND
+        assert get.json()["detail"] == delete.json()["detail"] == "Attachment not found"
+
+
+class TestCascadeAndNoteContract:
+    def test_deleting_the_note_removes_its_attachments(
+        self, client: TestClient, auth_headers, sample_note, second_note, test_db_engine
+    ):
+        _uploaded(client, auth_headers)
+        _uploaded(client, auth_headers, filename="b.txt", data=b"b")
+        _uploaded(client, auth_headers, filename="c.txt", data=b"c", note_id=second_note)
+
+        response = client.delete(f"/api/notes/{NOTE_ID}", headers=auth_headers)
+
+        assert response.status_code == status.HTTP_200_OK
+        assert _attachment_count(test_db_engine) == 1
+
+    def test_deleting_the_account_removes_its_attachments(
+        self, client: TestClient, auth_headers, sample_note, sample_user_data, test_db_engine
+    ):
+        _uploaded(client, auth_headers)
+
+        response = client.request(
+            "DELETE",
+            "/api/settings/delete-account",
+            headers=auth_headers,
+            json={"password": sample_user_data["password"]},
+        )
+
+        assert response.status_code == status.HTTP_200_OK
+        assert _attachment_count(test_db_engine) == 0
+
+    def test_note_responses_are_unchanged_by_attachments(self, client: TestClient, auth_headers, sample_note):
+        _uploaded(client, auth_headers)
+        note_keys = {"id", "title", "content", "tags", "createdAt", "updatedAt"}
+
+        listed = client.get("/api/notes/", headers=auth_headers)
+        single = client.get(f"/api/notes/{NOTE_ID}", headers=auth_headers)
+        updated = client.put(f"/api/notes/{NOTE_ID}", headers=auth_headers, json={"content": "# Changed\n\nBody"})
+        created = client.post("/api/notes/", headers=auth_headers, json={"title": "New note", "content": "# New note"})
+        deleted = client.delete(f"/api/notes/{NOTE_ID}", headers=auth_headers)
+
+        assert listed.status_code == single.status_code == updated.status_code == status.HTTP_200_OK
+        assert created.status_code == status.HTTP_200_OK
+        assert [set(note) for note in listed.json()] == [note_keys]
+        assert set(single.json()) == note_keys
+        assert set(updated.json()) == note_keys
+        assert set(created.json()) == note_keys
+        assert deleted.json() == {"message": "Note deleted successfully", "deleted_id": NOTE_ID}

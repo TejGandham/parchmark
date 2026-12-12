@@ -2,7 +2,7 @@
 
 > Domain map, layer dependencies, runtime contracts, and cross-cutting concerns for ParchMark. Implementation plans should be able to rely on this document without re-deriving the system from source; where a detail is deliberately delegated (commands, env-var values, endpoint catalogs), the pointer says where it lives.
 
-ParchMark is a full-stack markdown note-taking app with two domains: a Vue 3 frontend (`ui/`) and a FastAPI backend (`backend/`). They communicate over `/api/*`; most calls are JSON REST endpoints, the settings notes export returns a ZIP download, and live note refresh rides an authenticated Server-Sent Events stream. Auth, note CRUD, tag edits, full-notes export, and live note-events refresh are wired to the backend. Two further features sit beside notes: personal API tokens (non-browser clients such as the MCP server authenticate with a `pmat_` Bearer token created in Settings) and artifacts (versioned HTML, Markdown or SVG documents published under a share link, with HTML and SVG shown only from a separate content origin). Copy and single-note export stay browser-only. For API endpoints, environment variables, commands, and coding patterns, see [AGENTS.md](../AGENTS.md).
+ParchMark is a full-stack markdown note-taking app with two domains: a Vue 3 frontend (`ui/`) and a FastAPI backend (`backend/`). They communicate over `/api/*`; most calls are JSON REST endpoints, the settings notes export returns a ZIP download, and live note refresh rides an authenticated Server-Sent Events stream. Auth, note CRUD, tag edits, full-notes export, and live note-events refresh are wired to the backend. Two further features sit beside notes: personal API tokens (non-browser clients such as the MCP server authenticate with a `pmat_` Bearer token created in Settings) and artifacts (versioned HTML, Markdown or SVG documents published under a share link, with HTML and SVG shown only from a separate content origin). A note can also carry file attachments: allowlisted document, image and archive files, stored in PostgreSQL and served only as downloads (see [Note Attachments](#note-attachments)). Copy and single-note export stay browser-only. For API endpoints, environment variables, commands, and coding patterns, see [AGENTS.md](../AGENTS.md).
 
 ```
 +----------------------+         +-----------------------+
@@ -42,8 +42,8 @@ Layers are listed bottom-up. Code may only import from layers **below** it—nev
  |  Design system                      |  Ds* components, icons, generated tokens
  |  design-system/                     |
  +-------------------------------------+
- |  Services                           |  HTTP client + auth/notes/settings/artifacts API wrappers
- |  services/{http.ts,auth.ts,notes.ts,noteEvents.ts,settings.ts,artifacts.ts} |
+ |  Services                           |  HTTP client + auth/notes/attachments/settings/artifacts API wrappers
+ |  services/{http.ts,auth.ts,notes.ts,attachments.ts,noteEvents.ts,settings.ts,artifacts.ts} |
  +-------------------------------------+
 ```
 
@@ -72,6 +72,7 @@ There is **no `types/`, `config/`, `utils/`, `store/`, or `router/` directory** 
 - Tag edits send the **full replacement set**, then prune active tag filters that no longer exist.
 - Theme lives in `AppShell` (not a composable): `pm_theme` in localStorage, mirrored to `document.documentElement.dataset.theme`, matching the `[data-theme="dark"]` selector the token build emits. A second theme consumer would require extracting it.
 - Search matches title+content lowercase substring; the tag filter is OR-any, not AND. Both compose in one `filteredNotes` computed, newest-first.
+- `NoteAttachments` mounts in the note pane at one of two places, by mode: above `NoteEditor` in edit mode (attach and remove controls stay in view above the tall textarea) and after `MarkdownProse` in read mode (download only; it renders nothing for a note without files). The two placements are separate instances, so a mode switch remounts the panel and refetches the list. Attachment state lives in `useAttachments`, one per panel instance and outside the shell's refs; uploads and removals persist at once and are independent of the draft's Save/Cancel.
 
 ### Design-Token Pipeline
 
@@ -88,15 +89,15 @@ Layers are listed bottom-up. Code may only import from layers **below** it. The 
 ```
 Main         main.py                          App bootstrap, lifespan, CORS, routers
   ^
-Routers      routers/{auth,notes,settings,health,artifacts,artifact_content}   API endpoint handlers (thin delegation)
+Routers      routers/{auth,notes,attachments,settings,health,artifacts,artifact_content}   API endpoint handlers (thin delegation)
   ^
-Services     services/                        Notes/auth/settings/API-token/artifact orchestration, health checks, note-event broker/streams
+Services     services/                        Notes/attachment/auth/settings/API-token/artifact orchestration, health checks, note-event broker/streams
   ^
 Auth         auth/                            JWT, OIDC, dependencies
   ^
 Schemas      schemas/                         Pydantic request/response models
   ^
-Models       models/                          SQLAlchemy ORM (User, Note, NoteTag, ApiToken, Artifact, ArtifactVersion)
+Models       models/                          SQLAlchemy ORM (User, Note, NoteTag, NoteAttachment, ApiToken, Artifact, ArtifactVersion)
   ^
 Database     database/                        Engine, sessions, init, seed
 ```
@@ -130,7 +131,8 @@ Database     database/                        Engine, sessions, init, seed
 Routers are thin dependency wiring; CRUD and auth business logic lives in services. **Endpoint handler bodies never raise** (sole exception: `routers/health.py`, 503 on DB failure); `routers/notes.py` additionally raises a 401 inside its router-local SSE auth dependency. Domain services own all other `HTTPException` raising:
 
 - **`routers/notes.py`**: dependency wiring plus calls into `services/notes_service.py` for CRUD; keeps the SSE stream — `GET /api/notes/events` returns a `StreamingResponse` of Server-Sent Events (see [Live Note Events](#live-note-events-pipeline))
-- **`services/notes_service.py`**: CRUD orchestration, note-ID generation, ORM→schema conversion, markdown processing, ownership 404s, and `SQLAlchemyError` → 500 handling. All functions take `(db, current_user, ...)` and return response schemas; the single ownership gate is `_get_owned_note` (`Note.id == note_id AND Note.user_id == user_id`)
+- **`services/notes_service.py`**: CRUD orchestration, note-ID generation, ORM→schema conversion, markdown processing, ownership 404s, and `SQLAlchemyError` → 500 handling. All functions take `(db, current_user, ...)` and return response schemas; the single ownership gate is `_get_owned_note` (`Note.id == note_id AND Note.user_id == user_id`); `get_owned_note_or_404` wraps it for other services
+- **`routers/attachments.py`** / **`services/attachment_service.py`**: files attached to a note, under `/api/notes/{note_id}/attachments` (list, upload, download, delete). Every call first passes `notes_service.get_owned_note_or_404`, then looks the attachment up by id **and** note id; see [Note Attachments](#note-attachments)
 - **`routers/auth.py`** / **`services/auth_service.py`**: login credential validation, token issuance/refresh, user lookup. The same router serves `POST|GET /api/auth/tokens` and `DELETE /api/auth/tokens/{token_id}`, backed by **`services/api_token_service.py`** (create, list, revoke, and the digest lookup `get_current_user` uses)
 - **`routers/settings.py`** / **`services/settings_service.py`**: account info, local-password changes, account deletion (ORM cascade), export filename sanitization, ZIP streaming
 - **`routers/artifacts.py`** / **`services/artifact_service.py`**: owner-only artifact API under `/api/artifacts` (publish, new version, list, get, visibility, delete, view-link, content); every query filters by owner and another user's id is a 404. `artifact_service` also signs and verifies view links
@@ -155,6 +157,7 @@ Protected routes use FastAPI's `Depends()` to pull `get_current_user` (Auth laye
 | `ApiToken` | int PK; `user_id` FK indexed with DB-side `ondelete="CASCADE"`; `name` String(100); `token_hash` String(64) unique+indexed, the SHA-256 hex digest of the plaintext (the plaintext is returned once at creation and never stored); `created_at` |
 | `Artifact` | int PK; `owner_id` FK indexed with `ondelete="CASCADE"`; `slug` String(32) unique+indexed, the share-link capability; `title` String(255); `visibility` `private` (default) or `unlisted`, CHECK-enforced; `current_version_id` FK to `artifact_versions` (nullable, `use_alter`) |
 | `ArtifactVersion` | immutable snapshot; `artifact_id` FK `ondelete="CASCADE"`; `version` starts at 1, unique per artifact, CHECK > 0; `content_type` `html`\|`markdown`\|`svg`, CHECK-enforced; `content` Text, stored verbatim |
+| `NoteAttachment` | int PK; `note_id` FK indexed with DB-side `ondelete="CASCADE"` and **no ORM relationship** (a relationship would lazy-load on `db.delete(note)`, which async sessions forbid), so note deletion removes attachments in the DB and account deletion reaches them through the ORM user→notes cascade; `filename` String(255), sanitized; `content_type` String(127), derived from the extension; `size_bytes` CHECK > 0; `data` bytea, **deferred** so list and metadata queries never read file contents; `created_at` |
 | `NoteTag` | one row per tag; `note_id` FK **with DB-side `ondelete="CASCADE"`** + `passive_deletes=True`; `UniqueConstraint(note_id, tag)`; CHECK `length(tag) > 0`; ordered by tag |
 
 ### Dual-Path Schema Creation (the central invariant)
@@ -243,7 +246,7 @@ Three credential types unified behind a single dependency:
 - **IDs:** `note-<epoch-ms>` app-generated strings; concurrent same-millisecond creates are unguarded (PK collision → 500).
 - **Responses:** `NoteResponse` uses literal camelCase field names (`createdAt`/`updatedAt`, ISO strings); after every mutation the note is **re-fetched from the DB** before conversion. Validation floors: content ≥4 chars, title 4-255 — the FE's default new note (`"# Untitled\n\n"`) is sized to clear the floor.
 - **Settings:** change-password requires `auth_provider == "local"` and a hash. Delete-account keys off `password_hash`, not provider: hash-bearing accounts must send the verifying password; hash-less (OIDC) accounts accept any ≥4-char string — the FE sends the typed `"DELETE"` confirmation, and the schema's `min_length=4` is exactly what makes that pass. Deletion is the ORM cascade (`db.delete(user)` removes notes and tags).
-- **Export:** ZIP is streamed to the client but note content is materialized in memory first; filenames dedupe via a sanitizing counter; `notes_metadata.json` is appended last and **tags are not exported** (the metadata dict is hand-built — new Note fields are silently omitted from export unless added there).
+- **Export:** ZIP is streamed to the client but note content is materialized in memory first; filenames dedupe via a sanitizing counter; `notes_metadata.json` is appended last and **tags and attachments are not exported** (the metadata dict is hand-built — new Note fields are silently omitted from export unless added there).
 - FE mapping: `useNotes` maps `NoteDTO` → `NoteMock` (epoch-ms timestamps, tags copied verbatim); `NoteMock` has **no title field** — the FE re-derives the title from content with its own `extractTitle`, deliberately ignoring the wire `title` (recorded decision in `useNotes.ts`).
 
 ### Markdown Processing
@@ -262,6 +265,19 @@ The frontend processes markdown for **display only**: `noteMockHelpers.ts` (`ext
 - **CORS** (`ALLOWED_ORIGINS`, credentialed, 5 methods) matters in dev; in production nginx serves `/api/` same-origin so CORS is mostly inert.
 - **Tenant isolation:** every note query filters by `current_user.id` (single gate `_get_owned_note`; 404 masking); the event stream isolates per-user at three layers (see pipeline section). These are core-beliefs invariants with dedicated tests.
 - Export filenames pass a sanitizer before entering the ZIP; OIDC validation checks `aud`/`azp`/`client_id` against `OIDC_AUDIENCE`.
+
+### Note Attachments
+
+Attachments are untrusted bytes stored in PostgreSQL (`note_attachments.data`), not on disk or in an object store: backend pods are replicas without a shared volume, and the k3s manifests that could add one live outside this repo. The per-file cap keeps that workable.
+
+- **Limits** (`attachment_service`): 10 MB per file (`MAX_ATTACHMENT_BYTES`), 20 files per note (`MAX_ATTACHMENTS_PER_NOTE`; count-then-insert, so concurrent uploads can overshoot by a few). The UI mirrors both and the extension list in `services/attachments.ts` to reject files before upload; the server is the authority and the two lists must be changed together.
+- **Type allowlist is by extension only** (`ALLOWED_TYPES`: PDF, Office and OpenDocument files, rtf/txt/md/csv, zip/7z/tar/gz, png/jpg/jpeg/gif/webp). HTML, SVG and anything unlisted is a 415. The stored content type is the one mapped to the extension; the client's is ignored. File contents are **not inspected**: a renamed file passes.
+- **Safety comes from serving, not from the allowlist.** The download route always sends `Content-Disposition: attachment` (quoted ASCII fallback plus RFC 5987 `filename*`), the stored fixed `Content-Type`, `X-Content-Type-Options: nosniff` and `Cache-Control: private, no-store`. Nothing is ever rendered inline on the app origin, which has no CSP. Any future preview must use an isolated origin the way artifacts do.
+- **Filenames** are reduced to the basename (both separators), stripped of control characters and capped at 255 characters. Browsers percent-encode `"` in multipart filenames (`%22`), and the name is stored as received.
+- **Size enforcement.** The service reads the upload in chunks and returns 413 once the total passes the cap, but Starlette has already received and spooled the whole multipart body by then, so the cap bounds what is stored, not what is received. `ui/nginx.http.conf` bounds the request body at `client_max_body_size 12m` on `/api/`; a body above that gets nginx's own HTML 413, not the `{detail, status_code, path}` shape.
+- **Ownership:** the note gate gives another user's note the same 404 as a missing one; an attachment id under the wrong note is a 404 `Attachment not found`.
+- **Downloads need the bearer header** (tokens are in localStorage, no cookies), so the UI fetches the bytes through `requestRaw` and saves the Blob under the listed filename; a plain link cannot download.
+- **Not covered:** attachments are absent from the notes export ZIP, from the MCP server's tools and from the note-events stream (no NOTIFY trigger on `note_attachments`), so another open session sees a new file only after it reloads the note's list.
 
 ### Artifact Content Isolation
 
@@ -354,7 +370,7 @@ There is **no settings object**. Each module reads its own env vars at import ti
 ### Process Model (production)
 
 - **Backend:** one uvicorn worker per container (no `workers` arg); scale-out is k3s replicas. Non-root user, multi-stage uv build (`backend/Dockerfile.prod`), container HEALTHCHECK curls `/api/health`. The entrypoint runs `alembic upgrade head` iff `APPLY_MIGRATIONS=true` **before** the app starts — enabled on a single deployment path; replicas run false.
-- **Frontend:** static Vite `dist/` served by nginx (`ui/Dockerfile`). `USE_HTTPS` selects the conf, and **the two confs differ materially**: `nginx.http.conf` proxies `location /api/` → `http://parchmark-backend:8000` (same-origin; the upstream name must resolve as a service), while `nginx.https.conf` is **static-only** — no `/api` proxy — and assumes an external proxy routes the API. A backend route outside `/api` is unreachable through same-origin serving; that is deliberate for `/a/`, which only the separate content origin routes (see [Artifact Content Isolation](#artifact-content-isolation)).
+- **Frontend:** static Vite `dist/` served by nginx (`ui/Dockerfile`). `USE_HTTPS` selects the conf, and **the two confs differ materially**: `nginx.http.conf` proxies `location /api/` → `http://parchmark-backend:8000` (same-origin; the upstream name must resolve as a service), and raises `client_max_body_size` to 12m there so attachment uploads (10 MB cap plus the multipart envelope) are not cut off at nginx's 1 MB default, while `nginx.https.conf` is **static-only** — no `/api` proxy — and assumes an external proxy routes the API. A backend route outside `/api` is unreachable through same-origin serving; that is deliberate for `/a/`, which only the separate content origin routes (see [Artifact Content Isolation](#artifact-content-isolation)).
 - **CI/CD (Forgejo):** `test.yml` (UI: Node 24 lint+tests; backend: ruff/format/mypy/pytest against DinD) and `deploy.yml` (push to main: build both images with `GIT_SHA`/`BUILD_DATE`, tag `latest` + `sha-<7>`, push to the **cluster-internal** Forgejo registry, `kubectl rollout restart`). **Verified caveat: `deploy.yml` has no `needs:` dependency on `test.yml`** — the "tests gate images" ordering is convention/timing, not enforced. Rollback = repin a `sha-` tag on the k3s Deployment.
 - **Out of repo:** k3s manifests (Deployments, ingress, secrets, replica counts, runtime env). Adding a backend env var requires a manifest change no PR here can make. `docker-compose.prod.yml` + `deploy/update.sh` are the retired pre-k3s path — reference only.
 
@@ -421,5 +437,6 @@ Deliberate simplifications and latent hazards a plan should treat as facts, not 
 - **Fresh-vs-brownfield schema divergences** (email index, `auth_provider` length).
 - **Prod `version` reports `"dev"`** — trust `gitSha` only.
 - Note-ID collisions under same-millisecond concurrent creates surface as 500s.
+- **Attachments are not in the notes export**, and their contents are not inspected (the allowlist is by extension).
 
 Resolutions and open product decisions are tracked in [docs/exec-plans/tech-debt-tracker.md](exec-plans/tech-debt-tracker.md).

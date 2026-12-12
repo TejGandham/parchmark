@@ -1,7 +1,7 @@
 import { mount } from "@vue/test-utils";
 import { describe, expect, it } from "vitest";
 
-import { MoreIcon, PlusIcon, SearchIcon } from ".";
+import { MoreIcon, PaperclipIcon, PlusIcon, SearchIcon } from ".";
 
 describe("design-system icons", () => {
   it("renders decorative SVGs by default", () => {
@@ -25,5 +25,13 @@ describe("design-system icons", () => {
 
     expect(wrapper.findAll("circle")).toHaveLength(3);
     expect(wrapper.get("svg").attributes("fill")).toBe("currentColor");
+  });
+
+  it("renders the paperclip as a decorative stroke icon", () => {
+    const wrapper = mount(PaperclipIcon);
+
+    expect(wrapper.get("svg").attributes("aria-hidden")).toBe("true");
+    expect(wrapper.get("svg").attributes("stroke")).toBe("currentColor");
+    expect(wrapper.get("path").attributes("d")).toMatch(/^m21.4 11.1/);
   });
 });

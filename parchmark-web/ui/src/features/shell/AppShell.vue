@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 
 import { useAuth } from "@/features/auth/useAuth";
 import MarkdownProse from "@/features/notes/MarkdownProse.vue";
+import NoteAttachments from "@/features/notes/NoteAttachments.vue";
 import NoteEditor from "@/features/notes/NoteEditor.vue";
 import NoteTagEditor from "@/features/notes/NoteTagEditor.vue";
 import {
@@ -449,6 +450,14 @@ function handleNoteMenuAction(id: NoteMenuAction) {
             @add-tag="addTagToActiveNote"
             @remove-tag="removeTagFromActiveNote"
           />
+          <!-- Edit mode shows the attachments panel above the editor, where the
+               attach control is in view; read mode lists the files after the
+               note body. -->
+          <NoteAttachments
+            v-if="mode === 'edit'"
+            :noteId="activeNote.id"
+            :editable="true"
+          />
           <NoteEditor
             v-if="mode === 'edit'"
             v-model="draftContent"
@@ -458,7 +467,10 @@ function handleNoteMenuAction(id: NoteMenuAction) {
             @save="saveDraft"
             @cancel="cancelEdit"
           />
-          <MarkdownProse v-else :markdown="activeNote.content" />
+          <template v-else>
+            <MarkdownProse :markdown="activeNote.content" />
+            <NoteAttachments :noteId="activeNote.id" :editable="false" />
+          </template>
         </div>
       </section>
 

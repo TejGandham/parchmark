@@ -8,6 +8,7 @@ import { useAuth } from "@/features/auth/useAuth";
 // hooks react to the shared auth ref, opening extra event streams.
 enableAutoUnmount(afterEach);
 import { mockNotes } from "@/features/notes/mockNotes";
+import NoteAttachments from "@/features/notes/NoteAttachments.vue";
 import { extractTitle } from "@/features/notes/noteMockHelpers";
 import { useSettings } from "@/features/settings/useSettings";
 
@@ -36,6 +37,23 @@ vi.mock("@/services/noteEvents", () => ({
   NOTE_EVENTS_PATH: "/notes/events",
   openNoteEventStream: noteEventsMock.open,
 }));
+
+// The attachments service is mocked so the note pane's attachment panel never
+// reaches the fetch stub, whose "/notes/" routes answer with the notes list.
+const attachmentsMock = vi.hoisted(() => ({
+  listAttachments: vi.fn(),
+  uploadAttachment: vi.fn(),
+  downloadAttachment: vi.fn(),
+  deleteAttachment: vi.fn(),
+}));
+vi.mock("@/services/attachments", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/services/attachments")>()),
+  ...attachmentsMock,
+}));
+
+beforeEach(() => {
+  attachmentsMock.listAttachments.mockReset().mockResolvedValue([]);
+});
 
 // useAuth is mocked with a controllable, reactive isAuthenticated (default
 // false, so the existing unauthenticated tests never start the stream).
@@ -296,6 +314,61 @@ describe("AppShell", () => {
           .element as HTMLTextAreaElement
       ).value,
     ).toBe(mockNotes[0].content);
+  });
+
+  it("shows the active note's attachments panel, editable only in edit mode", async () => {
+    const wrapper = mount(AppShell);
+    await flushPromises();
+
+    const panel = () => wrapper.getComponent(NoteAttachments);
+    expect(panel().props()).toEqual({
+      noteId: mockNotes[0].id,
+      editable: false,
+    });
+    expect(attachmentsMock.listAttachments).toHaveBeenCalledWith(
+      mockNotes[0].id,
+    );
+
+    await wrapper.get('[aria-label="Switch to edit mode"]').trigger("click");
+    expect(panel().props()).toEqual({
+      noteId: mockNotes[0].id,
+      editable: true,
+    });
+    expect(wrapper.find(".note-attachments__attach").exists()).toBe(true);
+
+    await wrapper.get('[aria-label="Return to read mode"]').trigger("click");
+    expect(panel().props("editable")).toBe(false);
+  });
+
+  it("lists attachments after the note body in read mode and above the editor in edit mode", async () => {
+    attachmentsMock.listAttachments.mockResolvedValue([
+      {
+        id: 1,
+        noteId: mockNotes[0].id,
+        filename: "report.pdf",
+        contentType: "application/pdf",
+        size: 28,
+        createdAt: "2026-12-11T00:00:00+00:00",
+      },
+    ]);
+    const wrapper = mount(AppShell);
+    await flushPromises();
+
+    const precedes = (first: string, second: string) =>
+      Boolean(
+        wrapper
+          .get(first)
+          .element.compareDocumentPosition(wrapper.get(second).element) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+      );
+
+    expect(precedes(".prose", ".note-attachments")).toBe(true);
+
+    await wrapper.get('[aria-label="Switch to edit mode"]').trigger("click");
+    await flushPromises();
+
+    expect(precedes(".note-tag-editor", ".note-attachments")).toBe(true);
+    expect(precedes(".note-attachments", ".note-editor")).toBe(true);
   });
 
   it("returns from edit mode to read mode from the header action", async () => {

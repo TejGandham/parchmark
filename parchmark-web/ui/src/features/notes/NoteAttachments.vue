@@ -1,0 +1,316 @@
+<script setup lang="ts">
+import { computed, ref } from "vue";
+
+import { PaperclipIcon, PlusIcon, XIcon } from "@/design-system/icons";
+import {
+  ALLOWED_ATTACHMENT_EXTENSIONS,
+  MAX_ATTACHMENTS_PER_NOTE,
+} from "@/services/attachments";
+
+import { useAttachments } from "./useAttachments";
+
+interface NoteAttachmentsProps {
+  noteId: string;
+  editable: boolean;
+}
+
+const props = defineProps<NoteAttachmentsProps>();
+
+const {
+  attachments,
+  loading,
+  uploading,
+  error,
+  removingId,
+  downloadingId,
+  atLimit,
+  upload,
+  remove,
+  download,
+} = useAttachments(() => props.noteId);
+
+const fileInput = ref<HTMLInputElement | null>(null);
+const accept = ALLOWED_ATTACHMENT_EXTENSIONS.map(
+  (extension) => `.${extension}`,
+).join(",");
+
+// Read mode shows the panel only when there is something to show; edit mode
+// always shows it so files can be attached.
+const visible = computed(
+  () => props.editable || attachments.value.length > 0 || error.value !== null,
+);
+
+const hint = computed(() =>
+  atLimit.value
+    ? `This note has the maximum of ${MAX_ATTACHMENTS_PER_NOTE} attachments.`
+    : "Up to 10 MB each. PDF, Office, text, image and archive files.",
+);
+
+/** Bytes as `812 B`, `48 KB` or `1.2 MB` (1 KB = 1024 B). */
+function formatSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function openPicker() {
+  fileInput.value?.click();
+}
+
+function handleFiles(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const files = Array.from(input.files ?? []);
+  // Clearing the value lets the same file be chosen again.
+  input.value = "";
+  if (files.length > 0) void upload(files);
+}
+</script>
+
+<template>
+  <section
+    v-if="visible"
+    class="note-attachments"
+    :class="{ 'is-editable': editable }"
+    aria-labelledby="note-attachments-title"
+  >
+    <div class="note-attachments__head">
+      <h2 id="note-attachments-title">Attachments</h2>
+      <span v-if="attachments.length">{{ attachments.length }}</span>
+    </div>
+
+    <ul v-if="attachments.length" class="note-attachments__list">
+      <li
+        v-for="attachment in attachments"
+        :key="attachment.id"
+        class="note-attachments__row"
+      >
+        <PaperclipIcon class="note-attachments__icon" :ariaHidden="true" />
+        <button
+          class="note-attachments__name"
+          type="button"
+          :disabled="downloadingId === attachment.id"
+          :title="`Download ${attachment.filename}`"
+          @click="download(attachment)"
+        >
+          {{ attachment.filename }}
+        </button>
+        <span class="note-attachments__size">
+          {{ formatSize(attachment.size) }}
+        </span>
+        <button
+          v-if="editable"
+          class="note-attachments__remove"
+          type="button"
+          :disabled="removingId === attachment.id"
+          :aria-label="`Remove ${attachment.filename}`"
+          @click="remove(attachment.id)"
+        >
+          <XIcon :ariaHidden="true" />
+        </button>
+      </li>
+    </ul>
+    <p
+      v-else-if="editable && !loading && !error"
+      class="note-attachments__empty"
+    >
+      No attachments yet.
+    </p>
+
+    <p v-if="error" class="note-attachments__error" role="alert">
+      {{ error }}
+    </p>
+
+    <div v-if="editable" class="note-attachments__actions">
+      <input
+        ref="fileInput"
+        class="sr-only"
+        type="file"
+        multiple
+        tabindex="-1"
+        aria-hidden="true"
+        :accept="accept"
+        @change="handleFiles"
+      />
+      <button
+        class="note-attachments__attach"
+        type="button"
+        :disabled="loading || uploading || atLimit"
+        @click="openPicker"
+      >
+        <PlusIcon :ariaHidden="true" />
+        <span>{{ uploading ? "Uploading…" : "Attach files" }}</span>
+      </button>
+      <p class="note-attachments__hint">{{ hint }}</p>
+    </div>
+  </section>
+</template>
+
+<style scoped>
+.note-attachments {
+  display: grid;
+  gap: 10px;
+  margin-top: 28px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+}
+
+.note-attachments.is-editable {
+  margin: 0 0 18px;
+  padding: 14px;
+  background: var(--surface);
+  border: 1px solid var(--line-2);
+  border-radius: var(--r);
+  box-shadow: var(--shadow-sm);
+}
+
+.note-attachments__head {
+  display: flex;
+  gap: 10px;
+  align-items: baseline;
+  justify-content: space-between;
+}
+
+.note-attachments__head h2 {
+  margin: 0;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.note-attachments__head span,
+.note-attachments__empty,
+.note-attachments__hint,
+.note-attachments__size {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.note-attachments__empty,
+.note-attachments__hint,
+.note-attachments__error {
+  margin: 0;
+}
+
+.note-attachments__error {
+  color: var(--danger);
+  font-size: 12px;
+}
+
+.note-attachments__list {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.note-attachments__row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  min-height: 30px;
+}
+
+.note-attachments__icon {
+  flex: none;
+  color: var(--muted);
+}
+
+.note-attachments__name {
+  min-width: 0;
+  padding: 2px 4px;
+  overflow: hidden;
+  color: var(--accent-600);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  background: none;
+  border: 0;
+  border-radius: var(--segment-item-radius);
+  cursor: pointer;
+}
+
+.note-attachments__name:hover:not(:disabled) {
+  color: var(--accent);
+  text-decoration: underline;
+}
+
+.note-attachments__size {
+  flex: none;
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+}
+
+.note-attachments__remove {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  color: var(--muted);
+  background: none;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.note-attachments__remove:hover:not(:disabled) {
+  color: var(--danger);
+  background: var(--danger-surface);
+}
+
+.note-attachments__name:focus-visible,
+.note-attachments__remove:focus-visible,
+.note-attachments__attach:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px var(--focus-ring);
+}
+
+.note-attachments__name:disabled,
+.note-attachments__remove:disabled,
+.note-attachments__attach:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.note-attachments__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  align-items: center;
+}
+
+.note-attachments__attach {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  justify-content: center;
+  min-height: var(--tool-size);
+  padding: 0 14px;
+  color: var(--surface);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 650;
+  background: var(--accent);
+  border: 1px solid var(--accent);
+  border-radius: var(--segment-item-radius);
+  cursor: pointer;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+</style>

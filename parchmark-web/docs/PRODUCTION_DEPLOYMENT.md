@@ -66,6 +66,8 @@ OIDC_USERNAME_CLAIM=preferred_username
 
 The frontend is built with `VITE_API_URL=/api`, so all API calls stay same-origin and Nginx in the frontend image proxies them to the backend. Never commit secrets; rotate `SECRET_KEY` and the DB password periodically (rotating `SECRET_KEY` invalidates all outstanding local JWTs).
 
+Note attachments upload through `/api/` as multipart bodies of up to about 11 MB. The frontend image's Nginx allows 12 MB there; the ingress and any proxy in front of it must allow at least as much, or uploads fail with a 413 before they reach the backend. Attachment bytes are stored in PostgreSQL, so they count toward database size and backups.
+
 ## Artifact Content Origin
 
 Published artifacts are untrusted HTML, SVG and Markdown. They are served by the backend's public `GET /a/{slug}` route, and that route must be reachable **only from its own host**, never from `notes.engen.tech` (whose Nginx forwards only `/api/`, so `/a/` there falls through to the SPA).

@@ -99,10 +99,11 @@ parchmark-web/
 │       ├── App.vue      # top-level auth gate: loading → LoginView → AppShell
 │       ├── features/    # auth/, shell/, notes/, settings/, artifacts/ (feature-first; SFCs + .ts)
 │       ├── design-system/  # base.css, tokens.css (generated), tokens/ (DTCG JSON + build.mjs), components/ (Ds*.vue), icons/
-│       └── services/    # http.ts (ofetch) + auth.ts (incl. API-token calls) + notes.ts + noteEvents.ts + settings.ts + artifacts.ts
+│       └── services/    # http.ts (ofetch) + auth.ts (incl. API-token calls) + notes.ts + attachments.ts + noteEvents.ts + settings.ts + artifacts.ts
 ├── backend/             # Backend (FastAPI)
 │   └── app/             # auth/, database/, models/, routers/, schemas/, services/, artifact_settings.py
 │                        # artifacts: routers/{artifacts,artifact_content}.py, services/{artifact_service,api_token_service}.py
+│                        # attachments: routers/attachments.py, services/attachment_service.py
 ├── makefiles/           # modular make targets
 ├── deploy/              # production scripts
 ├── docs/
@@ -126,6 +127,7 @@ Notable non-obvious endpoints:
 - `GET /api/health` (DB + version info).
 - `/api/auth/tokens`: create (`POST`, plaintext returned once), list (`GET`), revoke (`DELETE /{token_id}`) personal API tokens.
 - `/api/artifacts`: publish (`POST`), new version (`POST /{id}/versions`), list (`GET`), get (`GET /{id}`), visibility (`POST /{id}/visibility`), delete (`DELETE /{id}`), signed view link (`POST /{id}/view-link`), owner-only raw content (`GET /{id}/content`).
+- `/api/notes/{note_id}/attachments`: list (`GET`), upload (`POST`, multipart field `file`; 10 MB per file, 20 per note, allowlisted extensions), download (`GET /{attachment_id}`, always as an attachment), delete (`DELETE /{attachment_id}`).
 - `GET /a/{slug}`: public, outside `/api`, served on the content origin (`ARTIFACT_CONTENT_ORIGIN`); unlisted artifacts only unless the request carries a signed view link.
 
 ## Environment Variables
@@ -182,7 +184,7 @@ For code patterns, conventions, and style, see [`docs/design-docs/code-patterns.
 ### Design system (frontend)
 - **DTCG token JSON → CSS pipeline.** Sources in `ui/src/design-system/tokens/`: `primitives.json`, `semantic.json` (light "Parchment"), `semantic.dark.json` (dark "Desk lamp"). W3C DTCG format (`$type`/`$value`), with a custom `$extensions["com.parchmark.cssName"]` to emit short var names (`--accent`, `--surface`, …)
 - Built by `npm run build:tokens` (`node src/design-system/tokens/build.mjs`, via **style-dictionary**): light → `:root`, dark → `[data-theme="dark"]`, concatenated into the **generated** `design-system/tokens.css` (do not edit by hand)
-- Reusable SFCs in `design-system/components/`: `DsMenu.vue`, `DsSegment.vue`, `DsToolButton.vue`. Icons are a hand-authored SVG factory in `design-system/icons/index.ts` (`createIcon(...)` → 18 components like `PlusIcon`, `SearchIcon`, `LockIcon`) — **no icon library dependency**
+- Reusable SFCs in `design-system/components/`: `DsMenu.vue`, `DsSegment.vue`, `DsToolButton.vue`. Icons are a hand-authored SVG factory in `design-system/icons/index.ts` (`createIcon(...)` → 19 components like `PlusIcon`, `SearchIcon`, `LockIcon`) — **no icon library dependency**
 
 ### Markdown
 - Frontend rendering lives in `ui/src/features/notes/markdownRender.ts`: `marked` (GFM) → rewrite `language-mermaid` fences into `<div class="mermaid">` → sanitize with `dompurify` (allows GFM task-list `input`s). `stripTitle()` (in `noteMockHelpers.ts`) drops the leading H1 before rendering a note (`renderMarkdownBody`; artifacts use `renderMarkdown` and keep it); `MarkdownProse.vue` emits via `v-html`
