@@ -53,6 +53,36 @@ function resolveRequestURL(path: string): string {
   return `${baseURL}/${requestPath}`;
 }
 
+/**
+ * Absolute URL of an API path, resolved against the page origin. For clients
+ * that need a full URL rather than a path (the tus upload client).
+ */
+export function absoluteApiURL(path: string): string {
+  return new URL(resolveRequestURL(path), window.location.origin).href;
+}
+
+/**
+ * The current access token from the wired auth hooks, or `null`. For
+ * transports that do not go through {@link request} and set the header
+ * themselves.
+ */
+export function currentAccessToken(): string | null {
+  return authHooks?.getToken() ?? null;
+}
+
+/**
+ * Run the auth refresh through the wired hooks. Resolves `false` when no hooks
+ * are wired or the refresh fails, so callers never see a rejection.
+ */
+export async function refreshAccessToken(): Promise<boolean> {
+  if (authHooks === null) return false;
+  try {
+    return await authHooks.onRefresh();
+  } catch {
+    return false;
+  }
+}
+
 // `retry: false` — this module owns the single refresh-and-retry policy, so
 // ofetch must not also retry on its own (which would double-send and exhaust
 // queued responses in tests / hit the server twice in production). The baseURL

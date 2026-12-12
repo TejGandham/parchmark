@@ -7,11 +7,12 @@ note may hold. Both are optional: an unset or empty variable takes the default.
 The process refuses to start when a value is not a positive whole number, or
 when the file size is above HARD_MAX_FILE_MB.
 
-HARD_MAX_FILE_MB exists because an attachment is held whole in memory while it
-is stored and while it is served (see app.services.attachment_service): the
-process peaks at about three times the file size per transfer in flight. The
-nginx in front of the API accepts upload bodies only up to this size plus the
-multipart envelope (ui/nginx.http.conf). Raise both together.
+HARD_MAX_FILE_MB is the largest size this storage has been run at. A file's
+size does not change how much memory a transfer needs: uploads and downloads
+move through the process one chunk at a time (see
+app.services.attachment_upload_service). What grows with it is the database,
+its backups, and the memory of the browser, which holds a download whole before
+saving it.
 
 The service reads MAX_FILE_MB and MAX_FILES_PER_NOTE from this module on every
 request, so a test can patch them here.
@@ -20,7 +21,7 @@ request, so a test can patch them here.
 import os
 
 DEFAULT_MAX_FILE_MB = 50
-HARD_MAX_FILE_MB = 100
+HARD_MAX_FILE_MB = 1024
 DEFAULT_MAX_FILES_PER_NOTE = 20
 
 

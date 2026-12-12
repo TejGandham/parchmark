@@ -62,15 +62,17 @@ OIDC_AUDIENCE=parchmark
 OIDC_OPAQUE_TOKEN_PREFIX=           # optional: restrict opaque token format (e.g. "authelia_at_")
 OIDC_DISCOVERY_URL=                 # optional: separate discovery URL (e.g. internal cluster DNS)
 OIDC_USERNAME_CLAIM=preferred_username
-ATTACHMENT_MAX_FILE_MB=50           # optional: largest note attachment in MB (default 50, at most 100)
+ATTACHMENT_MAX_FILE_MB=50           # optional: largest note attachment in MB (default 50, at most 1024)
 ATTACHMENT_MAX_FILES_PER_NOTE=20    # optional: most attachments on one note (default 20)
 ```
 
-The frontend is built with `VITE_API_URL=/api`, so all API calls stay same-origin and Nginx in the frontend image proxies them to the backend. Never commit secrets; rotate `SECRET_KEY` and the DB password periodically (rotating `SECRET_KEY` invalidates all outstanding local JWTs).
+The frontend is built with `VITE_API_URL=/api`, so all API calls stay same-origin: the ingress routes `/api/` to the backend service and everything else to the frontend. Never commit secrets; rotate `SECRET_KEY` and the DB password periodically (rotating `SECRET_KEY` invalidates all outstanding local JWTs).
 
-Note attachments upload to `/api/notes/<id>/attachments` as multipart bodies. The frontend image's Nginx allows 102 MB on that route, which is the largest value `ATTACHMENT_MAX_FILE_MB` can take plus the multipart envelope. The ingress and any proxy in front of it must allow the configured file size plus about 1 MB, or uploads fail with a 413 before they reach the backend.
+Note attachments upload through `/api/notes/<id>/attachments/uploads` as resumable uploads (tus 1.0), in requests of at most 16 MiB. The ingress and any proxy in front of it must pass `POST`, `HEAD`, `PATCH` and `DELETE` on that path and a 16 MiB request body. A proxy that buffers request bodies still works, but an upload request that is cut off then loses the bytes of that request; one that streams them keeps what arrived. A proxy must also pass the backend's 4xx and 5xx answers on that path unchanged: the UI refreshes its token on a 401, asks for the offset again on a 409 and retries a 5xx, and stops on any other 4xx.
 
-The backend holds each file in memory while it stores or serves it: about three times the file size per transfer in flight, on top of about 90 MB idle. Size the backend pod's memory limit for the configured file size. At the 50 MB default, one transfer needs about 240 MB and two at once about 390 MB. Attachment bytes are stored in PostgreSQL, so they count toward database size and backups.
+Memory does not grow with file size: the backend and PostgreSQL each ran with a 256 MB limit while storing and serving files of up to 1 GB. Attachment bytes are stored in PostgreSQL, so they count toward database size and backups. An upload that is never finished is removed once it is 24 hours old, when the next upload starts.
+
+Deleting stored bytes is the slow operation: with those limits 50 MB took 1 to 3 seconds, 500 MB took 17 seconds and 1 GB took 53 seconds. A note's files are deleted in the request that deletes the note, so a note that holds 1 GB takes about a minute to delete. If the proxy gives up first (nginx waits 60 seconds by default), the deletion still completes.
 
 ## Artifact Content Origin
 

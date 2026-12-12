@@ -1,36 +1,41 @@
-"""Note attachment business logic: upload, list, download and delete files attached to a note.
+"""Note attachment business logic: list, download and delete the files attached to a note.
+
+A file reaches a note through the resumable upload in
+``app.services.attachment_upload_service``, which stores its bytes as
+``NoteAttachmentChunk`` rows. This module sees a file only once every byte has
+arrived; an upload still in progress is not an attachment.
 
 Ownership rule: every operation first passes the owned-note gate in
 ``notes_service``, so another user's note behaves exactly like one that does
 not exist (404 ``Note not found``). An attachment is then looked up by id AND
 note id, so an attachment of a different note is a 404 ``Attachment not found``.
 
-Upload rules: the filename is reduced to its basename without control
-characters; its extension must be in ``ALLOWED_TYPES``, and the stored content
-type is the one mapped there (the client's content type is ignored). Files are
-read in chunks and rejected as soon as they pass the size limit; a note holds
-at most the per-note limit of files. Both limits come from
+File rules, applied when an upload starts: the filename is reduced to its
+basename without control characters; its extension must be in
+``ALLOWED_TYPES``, and the stored content type is the one mapped there (what the
+client says about the type is ignored). The size and per-note limits come from
 ``app.attachment_settings`` and are read on every request.
 
-Downloads are always served as ``Content-Disposition: attachment`` with
-``nosniff``, never inline, so the browser does not render the content.
+Downloads are streamed one chunk row at a time, and are always served as
+``Content-Disposition: attachment`` with ``nosniff``, never inline, so the
+browser does not render the content.
 """
 
 import logging
+from collections.abc import AsyncIterator
 from typing import Any
 from urllib.parse import quote
 
-from fastapi import HTTPException, UploadFile, status
-from fastapi.responses import Response
-from sqlalchemy import delete, func, select
+from fastapi import HTTPException, status
+from fastapi.responses import StreamingResponse
+from sqlalchemy import delete, select
 from sqlalchemy.engine import Row
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import undefer
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app import attachment_settings
 from app.models.models import User
-from app.models.note_attachment import NoteAttachment
+from app.models.note_attachment import NoteAttachment, NoteAttachmentChunk
 from app.schemas.attachment import AttachmentLimitsResponse, AttachmentResponse
 from app.schemas.schemas import DeleteResponse
 from app.services.notes_service import get_owned_note_or_404
@@ -38,8 +43,7 @@ from app.services.notes_service import get_owned_note_or_404
 logger = logging.getLogger(__name__)
 
 MAX_FILENAME_LENGTH = 255
-_BYTES_PER_MB = 1024 * 1024
-_READ_CHUNK_BYTES = 64 * 1024
+BYTES_PER_MB = 1024 * 1024
 
 ALLOWED_TYPES: dict[str, str] = {
     "pdf": "application/pdf",
@@ -67,7 +71,7 @@ ALLOWED_TYPES: dict[str, str] = {
     "webp": "image/webp",
 }
 
-# Every column except data, for list and metadata queries.
+# What the list and the download need to know about a file.
 _METADATA_COLUMNS = (
     NoteAttachment.id,
     NoteAttachment.note_id,
@@ -78,7 +82,11 @@ _METADATA_COLUMNS = (
 )
 
 
-def _bad_request(detail: str) -> HTTPException:
+# True for a file whose bytes have all arrived.
+IS_COMPLETE = NoteAttachment.received_bytes == NoteAttachment.size_bytes
+
+
+def bad_request(detail: str) -> HTTPException:
     return HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail)
 
 
@@ -86,12 +94,12 @@ def _attachment_not_found() -> HTTPException:
     return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Attachment not found")
 
 
-def _database_error(action: str, error: SQLAlchemyError) -> HTTPException:
+def database_error(action: str, error: SQLAlchemyError) -> HTTPException:
     """Log a database failure and return the 500 to raise.
 
     Only the exception type and, when the driver gives one, the SQLSTATE are
     logged. The exception text is left out: for a failed INSERT it holds the
-    statement's bound values (the filename and the start of the file bytes),
+    statement's bound values (the filename, or the start of a chunk's bytes),
     and a constraint violation can echo the whole failing row.
     """
     sqlstate = getattr(getattr(error, "orig", None), "sqlstate", None)
@@ -109,9 +117,9 @@ def clean_filename(raw: str | None) -> str:
     basename = (raw or "").replace("\\", "/").rsplit("/", 1)[-1]
     cleaned = "".join(ch for ch in basename if ord(ch) >= 32 and ord(ch) != 127).strip()
     if not cleaned:
-        raise _bad_request("Filename is required")
+        raise bad_request("Filename is required")
     if len(cleaned) > MAX_FILENAME_LENGTH:
-        raise _bad_request("Filename is too long")
+        raise bad_request("Filename is too long")
     return cleaned
 
 
@@ -137,27 +145,9 @@ def content_disposition(filename: str) -> str:
 def limits() -> AttachmentLimitsResponse:
     """Return the attachment limits now in force, for clients that check a file before uploading it."""
     return AttachmentLimitsResponse(
-        maxFileBytes=attachment_settings.MAX_FILE_MB * _BYTES_PER_MB,
+        maxFileBytes=attachment_settings.MAX_FILE_MB * BYTES_PER_MB,
         maxFilesPerNote=attachment_settings.MAX_FILES_PER_NOTE,
     )
-
-
-async def _read_capped(file: UploadFile) -> bytes:
-    """Read the upload in chunks, stopping with a 413 as soon as it passes the size limit."""
-    max_mb = attachment_settings.MAX_FILE_MB
-    max_bytes = max_mb * _BYTES_PER_MB
-    chunks: list[bytes] = []
-    total = 0
-    while chunk := await file.read(_READ_CHUNK_BYTES):
-        total += len(chunk)
-        if total > max_bytes:
-            raise HTTPException(
-                status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail=f"File is larger than {max_mb} MB"
-            )
-        chunks.append(chunk)
-    if total == 0:
-        raise _bad_request("File is empty")
-    return b"".join(chunks)
 
 
 def _to_response(attachment: NoteAttachment | Row[Any]) -> AttachmentResponse:
@@ -177,61 +167,57 @@ async def list_attachments(db: AsyncSession, current_user: User, note_id: str) -
     await get_owned_note_or_404(db, current_user, note_id)
     result = await db.execute(
         select(*_METADATA_COLUMNS)
-        .filter(NoteAttachment.note_id == note_id)
+        .filter(NoteAttachment.note_id == note_id, IS_COMPLETE)
         .order_by(NoteAttachment.created_at, NoteAttachment.id)
     )
     return [_to_response(row) for row in result.all()]
 
 
-async def upload_attachment(db: AsyncSession, current_user: User, note_id: str, file: UploadFile) -> AttachmentResponse:
-    """Store an uploaded file on the user's note.
+async def _stream_chunks(session_factory: async_sessionmaker[AsyncSession], attachment_id: int) -> AsyncIterator[bytes]:
+    """Yield the attachment's bytes one chunk row at a time.
 
-    Checks run in this order: note ownership (404), filename (400), extension (415),
-    per-note count (409), then the size cap while reading (413) and empty file (400).
+    Each row is read in a session of its own, so no database connection is held
+    while the client takes its time over the bytes already sent. A file deleted
+    part-way through ends the stream early, which the client sees as a failed
+    download because fewer bytes arrive than Content-Length announced.
     """
-    await get_owned_note_or_404(db, current_user, note_id)
-    filename = clean_filename(file.filename)
-    content_type = content_type_for(filename)
+    seq = 0
+    while True:
+        async with session_factory() as session:
+            data = await session.scalar(
+                select(NoteAttachmentChunk.data).filter(
+                    NoteAttachmentChunk.attachment_id == attachment_id, NoteAttachmentChunk.seq == seq
+                )
+            )
+        if data is None:
+            return
+        yield data
+        seq += 1
 
-    count = await db.scalar(select(func.count()).select_from(NoteAttachment).filter(NoteAttachment.note_id == note_id))
-    max_files = attachment_settings.MAX_FILES_PER_NOTE
-    if (count or 0) >= max_files:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"A note can have at most {max_files} attachments",
+
+async def download_attachment(
+    db: AsyncSession,
+    session_factory: async_sessionmaker[AsyncSession],
+    current_user: User,
+    note_id: str,
+    attachment_id: int,
+) -> StreamingResponse:
+    """Return the attachment as a streamed download that browsers never render inline."""
+    await get_owned_note_or_404(db, current_user, note_id)
+    result = await db.execute(
+        select(*_METADATA_COLUMNS).filter(
+            NoteAttachment.id == attachment_id, NoteAttachment.note_id == note_id, IS_COMPLETE
         )
-
-    data = await _read_capped(file)
-    attachment = NoteAttachment(
-        note_id=note_id, filename=filename, content_type=content_type, size_bytes=len(data), data=data
     )
-    try:
-        db.add(attachment)
-        await db.flush()
-        # The flush returns id and created_at; build the response before commit expires them.
-        response = _to_response(attachment)
-        await db.commit()
-    except SQLAlchemyError as e:
-        await db.rollback()
-        raise _database_error(f"store attachment on note {note_id}", e) from None
-    return response
-
-
-async def download_attachment(db: AsyncSession, current_user: User, note_id: str, attachment_id: int) -> Response:
-    """Return the attachment's bytes as a download that browsers never render inline."""
-    await get_owned_note_or_404(db, current_user, note_id)
-    attachment = await db.scalar(
-        select(NoteAttachment)
-        .options(undefer(NoteAttachment.data))
-        .filter(NoteAttachment.id == attachment_id, NoteAttachment.note_id == note_id)
-    )
+    attachment = result.one_or_none()
     if attachment is None:
         raise _attachment_not_found()
     # Content-Type goes in headers, not media_type, so no charset is appended to text types.
-    return Response(
-        content=attachment.data,
+    return StreamingResponse(
+        _stream_chunks(session_factory, attachment.id),
         headers={
             "Content-Type": attachment.content_type,
+            "Content-Length": str(attachment.size_bytes),
             "Content-Disposition": content_disposition(attachment.filename),
             "X-Content-Type-Options": "nosniff",
             "Cache-Control": "private, no-store",
@@ -245,7 +231,7 @@ async def delete_attachment(db: AsyncSession, current_user: User, note_id: str, 
     try:
         deleted_id = await db.scalar(
             delete(NoteAttachment)
-            .where(NoteAttachment.id == attachment_id, NoteAttachment.note_id == note_id)
+            .where(NoteAttachment.id == attachment_id, NoteAttachment.note_id == note_id, IS_COMPLETE)
             .returning(NoteAttachment.id)
         )
         if deleted_id is None:
@@ -254,5 +240,5 @@ async def delete_attachment(db: AsyncSession, current_user: User, note_id: str, 
         await db.commit()
     except SQLAlchemyError as e:
         await db.rollback()
-        raise _database_error(f"delete attachment {attachment_id}", e) from None
+        raise database_error(f"delete attachment {attachment_id}", e) from None
     return DeleteResponse(message="Attachment deleted successfully", deleted_id=str(deleted_id))

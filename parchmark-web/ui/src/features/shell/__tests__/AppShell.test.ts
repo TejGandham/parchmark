@@ -76,9 +76,9 @@ async function attachFiles(
 }
 
 function attachmentDeferred() {
-  let resolve!: (value: AttachmentDTO) => void;
+  let resolve!: () => void;
   let reject!: (reason: unknown) => void;
-  const promise = new Promise<AttachmentDTO>((res, rej) => {
+  const promise = new Promise<void>((res, rej) => {
     resolve = res;
     reject = rej;
   });
@@ -382,14 +382,17 @@ describe("AppShell", () => {
     expect(attachmentsMock.uploadAttachment).toHaveBeenCalledTimes(1);
 
     await wrapper.get('[aria-label="Return to read mode"]').trigger("click");
-    upload.resolve({
-      id: 9,
-      noteId: mockNotes[0].id,
-      filename: "late.pdf",
-      contentType: "application/pdf",
-      size: 1,
-      createdAt: "2026-12-11T00:00:00+00:00",
-    });
+    attachmentsMock.listAttachments.mockResolvedValue([
+      {
+        id: 9,
+        noteId: mockNotes[0].id,
+        filename: "late.pdf",
+        contentType: "application/pdf",
+        size: 1,
+        createdAt: "2026-12-11T00:00:00+00:00",
+      },
+    ]);
+    upload.resolve();
     await flushPromises();
 
     expect(wrapper.getComponent(NoteAttachments).props("editable")).toBe(false);

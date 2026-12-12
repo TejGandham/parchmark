@@ -125,7 +125,7 @@ describe("useAttachments limits", () => {
     api.listAttachments.mockResolvedValue(
       Array.from({ length: 50 }, (_, index) => dto(index + 1, `f${index}.pdf`)),
     );
-    api.uploadAttachment.mockResolvedValue(dto(99, "huge.pdf"));
+    api.uploadAttachment.mockResolvedValue(undefined);
     const { upload, error } = setup();
     await flushPromises();
 
@@ -230,12 +230,19 @@ describe("useAttachments loading", () => {
 });
 
 describe("useAttachments upload", () => {
-  it("uploads valid files one at a time in order and appends each result", async () => {
-    api.listAttachments.mockResolvedValue([dto(1, "a.pdf")]);
-    const first = deferred<AttachmentDTO>();
+  it("uploads valid files one at a time in order and reloads the list after each", async () => {
+    api.listAttachments
+      .mockResolvedValueOnce([dto(1, "a.pdf")])
+      .mockResolvedValueOnce([dto(1, "a.pdf"), dto(2, "b.docx")])
+      .mockResolvedValueOnce([
+        dto(1, "a.pdf"),
+        dto(2, "b.docx"),
+        dto(3, "c.png"),
+      ]);
+    const first = deferred<void>();
     api.uploadAttachment
       .mockReturnValueOnce(first.promise)
-      .mockResolvedValueOnce(dto(3, "c.png"));
+      .mockResolvedValueOnce(undefined);
     const { attachments, uploading, upload, error } = setup();
     await flushPromises();
 
@@ -244,22 +251,143 @@ describe("useAttachments upload", () => {
     expect(uploading.value).toBe(true);
     expect(api.uploadAttachment).toHaveBeenCalledTimes(1);
     expect(api.uploadAttachment.mock.calls[0][1].name).toBe("b.docx");
+    expect(api.listAttachments).toHaveBeenCalledTimes(1);
 
-    first.resolve(dto(2, "b.docx"));
+    first.resolve();
     await pending;
 
     expect(api.uploadAttachment).toHaveBeenCalledTimes(2);
     expect(api.uploadAttachment.mock.calls[1]).toEqual([
       "n1",
       expect.objectContaining({ name: "c.png" }),
+      expect.any(Function),
     ]);
+    expect(api.listAttachments).toHaveBeenCalledTimes(3);
+    expect(api.listAttachments).toHaveBeenLastCalledWith("n1");
     expect(attachments.value.map((item) => item.id)).toEqual([1, 2, 3]);
     expect(uploading.value).toBe(false);
     expect(error.value).toBeNull();
   });
 
+  it("does not show the list as loading while it reloads after an upload", async () => {
+    const reload = deferred<AttachmentDTO[]>();
+    api.listAttachments
+      .mockResolvedValueOnce([])
+      .mockReturnValueOnce(reload.promise);
+    api.uploadAttachment.mockResolvedValue(undefined);
+    const { upload, loading, attachments } = setup();
+    await flushPromises();
+
+    const pending = upload([file("a.pdf")]);
+    await flushPromises();
+    expect(api.listAttachments).toHaveBeenCalledTimes(2);
+    expect(loading.value).toBe(false);
+
+    reload.resolve([dto(1, "a.pdf")]);
+    await pending;
+    expect(attachments.value).toEqual([dto(1, "a.pdf")]);
+  });
+
+  it("shows the file in flight with its bytes sent", async () => {
+    const first = deferred<void>();
+    const second = deferred<void>();
+    api.uploadAttachment
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise);
+    const { upload, progress } = setup();
+    await flushPromises();
+    expect(progress.value).toBeNull();
+
+    const pending = upload([file("big.pdf", 400), file("next.pdf", 50)]);
+    await nextTick();
+    expect(progress.value).toEqual({
+      name: "big.pdf",
+      sentBytes: 0,
+      totalBytes: 400,
+    });
+
+    const report = api.uploadAttachment.mock.calls[0][2] as (
+      sent: number,
+      total: number,
+    ) => void;
+    report(100, 400);
+    expect(progress.value).toEqual({
+      name: "big.pdf",
+      sentBytes: 100,
+      totalBytes: 400,
+    });
+
+    first.resolve();
+    await vi.waitFor(() =>
+      expect(api.uploadAttachment).toHaveBeenCalledTimes(2),
+    );
+    expect(progress.value).toEqual({
+      name: "next.pdf",
+      sentBytes: 0,
+      totalBytes: 50,
+    });
+
+    second.resolve();
+    await pending;
+    expect(progress.value).toBeNull();
+  });
+
+  it("clears the progress when the batch ends in a failure", async () => {
+    api.uploadAttachment.mockRejectedValue(new ApiError(503, "Unavailable"));
+    const { upload, progress } = setup();
+    await flushPromises();
+
+    await upload([file("a.pdf")]);
+
+    expect(progress.value).toBeNull();
+  });
+
+  it("clears the progress when the note changes and ignores later reports", async () => {
+    const first = deferred<void>();
+    api.uploadAttachment.mockReturnValueOnce(first.promise);
+    const { noteId, upload, progress } = setup();
+    await flushPromises();
+
+    const pending = upload([file("a.pdf", 400)]);
+    await nextTick();
+    expect(progress.value).not.toBeNull();
+
+    noteId.value = "n2";
+    await flushPromises();
+    expect(progress.value).toBeNull();
+
+    const report = api.uploadAttachment.mock.calls[0][2] as (
+      sent: number,
+      total: number,
+    ) => void;
+    report(200, 400);
+    expect(progress.value).toBeNull();
+
+    first.resolve();
+    await pending;
+    expect(progress.value).toBeNull();
+  });
+
+  it("ends the batch with the detail when the list cannot be reloaded", async () => {
+    api.listAttachments
+      .mockResolvedValueOnce([])
+      .mockRejectedValueOnce(new ApiError(400, "Bad request"));
+    api.uploadAttachment.mockResolvedValue(undefined);
+    const { upload, error, uploading } = setup();
+    await flushPromises();
+
+    await upload([file("a.pdf"), file("b.pdf")]);
+
+    expect(api.uploadAttachment).toHaveBeenCalledTimes(1);
+    expect(error.value).toBe("Bad request");
+    expect(uploading.value).toBe(false);
+  });
+
   it("skips a file with a disallowed type and uploads the rest", async () => {
-    api.uploadAttachment.mockResolvedValue(dto(2, "notes.TXT"));
+    api.listAttachments
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([dto(2, "notes.TXT")]);
+    api.uploadAttachment.mockResolvedValue(undefined);
     const { upload, error, attachments } = setup();
     await flushPromises();
 
@@ -297,7 +425,7 @@ describe("useAttachments upload", () => {
   });
 
   it("accepts a file of exactly the size limit", async () => {
-    api.uploadAttachment.mockResolvedValue(dto(2, "edge.pdf"));
+    api.uploadAttachment.mockResolvedValue(undefined);
     const { upload, error } = setup();
     await flushPromises();
 
@@ -308,7 +436,7 @@ describe("useAttachments upload", () => {
   });
 
   it("skips an empty file", async () => {
-    api.uploadAttachment.mockResolvedValue(dto(2, "ok.pdf"));
+    api.uploadAttachment.mockResolvedValue(undefined);
     const { upload, error } = setup();
     await flushPromises();
 
@@ -320,10 +448,13 @@ describe("useAttachments upload", () => {
   });
 
   it("counts existing attachments and the batch toward the server's per-note limit", async () => {
-    api.listAttachments.mockResolvedValue(
-      Array.from({ length: 4 }, (_, index) => dto(index + 1, `f${index}.pdf`)),
+    const existing = Array.from({ length: 4 }, (_, index) =>
+      dto(index + 1, `f${index}.pdf`),
     );
-    api.uploadAttachment.mockResolvedValue(dto(5, "last.pdf"));
+    api.listAttachments
+      .mockResolvedValueOnce(existing)
+      .mockResolvedValueOnce([...existing, dto(5, "last.pdf")]);
+    api.uploadAttachment.mockResolvedValue(undefined);
     const { upload, error, attachments } = setup();
     await flushPromises();
 
@@ -339,9 +470,12 @@ describe("useAttachments upload", () => {
   it.each([400, 413, 415])(
     "names a file the server rejects with %i and uploads the rest",
     async (status) => {
+      api.listAttachments
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([dto(2, "ok.pdf")]);
       api.uploadAttachment
         .mockRejectedValueOnce(new ApiError(status, "Rejected"))
-        .mockResolvedValueOnce(dto(2, "ok.pdf"));
+        .mockResolvedValueOnce(undefined);
       const { upload, error, attachments, uploading } = setup();
       await flushPromises();
 
@@ -366,8 +500,11 @@ describe("useAttachments upload", () => {
   ])(
     "stops the remaining uploads on %s and shows its detail",
     async (_label, failure) => {
+      api.listAttachments
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([dto(2, "ok.pdf")]);
       api.uploadAttachment
-        .mockResolvedValueOnce(dto(2, "ok.pdf"))
+        .mockResolvedValueOnce(undefined)
         .mockRejectedValueOnce(failure);
       const { upload, error, attachments, uploading } = setup();
       await flushPromises();
@@ -401,7 +538,7 @@ describe("useAttachments upload", () => {
   });
 
   it("stops a batch and discards its results when the note changes mid-upload", async () => {
-    const first = deferred<AttachmentDTO>();
+    const first = deferred<void>();
     api.uploadAttachment.mockReturnValueOnce(first.promise);
     const { noteId, upload, attachments, uploading } = setup();
     await flushPromises();
@@ -412,16 +549,17 @@ describe("useAttachments upload", () => {
     await flushPromises();
     expect(uploading.value).toBe(false);
 
-    first.resolve(dto(1, "a.pdf"));
+    first.resolve();
     await pending;
 
     expect(api.uploadAttachment).toHaveBeenCalledTimes(1);
+    expect(api.listAttachments.mock.calls).toEqual([["n1"], ["n2"]]);
     expect(attachments.value).toEqual([]);
     expect(uploading.value).toBe(false);
   });
 
   it("discards a server error from a note that is no longer active", async () => {
-    const first = deferred<AttachmentDTO>();
+    const first = deferred<void>();
     api.uploadAttachment.mockReturnValueOnce(first.promise);
     const { noteId, upload, error } = setup();
     await flushPromises();
@@ -445,7 +583,7 @@ describe("useAttachments upload", () => {
   });
 
   it("clears a previous error at the start of a new action", async () => {
-    api.uploadAttachment.mockResolvedValue(dto(2, "ok.pdf"));
+    api.uploadAttachment.mockResolvedValue(undefined);
     const { upload, error } = setup();
     await flushPromises();
 

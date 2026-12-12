@@ -6,7 +6,7 @@ import pytest
 from fastapi import HTTPException
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 
-from app.services.attachment_service import _database_error, clean_filename, content_disposition, content_type_for
+from app.services.attachment_service import clean_filename, content_disposition, content_type_for, database_error
 
 
 @pytest.mark.parametrize(
@@ -105,7 +105,7 @@ def test_database_error_logs_no_statement_or_bound_values(caplog: pytest.LogCapt
     )
 
     with caplog.at_level(logging.ERROR, logger="app.services.attachment_service"):
-        exc = _database_error("store attachment on note note-1", error)
+        exc = database_error("store attachment on note note-1", error)
 
     assert (exc.status_code, exc.detail) == (500, "Database error")
     assert "Failed to store attachment on note note-1: DBAPIError (SQLSTATE 23514)" in caplog.text
@@ -116,7 +116,7 @@ def test_database_error_logs_no_statement_or_bound_values(caplog: pytest.LogCapt
 
 def test_database_error_without_a_driver_error_logs_the_type_only(caplog: pytest.LogCaptureFixture):
     with caplog.at_level(logging.ERROR, logger="app.services.attachment_service"):
-        _database_error("delete attachment 7", SQLAlchemyError("connection details"))
+        database_error("delete attachment 7", SQLAlchemyError("connection details"))
 
     assert "Failed to delete attachment 7: SQLAlchemyError" in caplog.text
     assert "connection details" not in caplog.text

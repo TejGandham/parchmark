@@ -62,6 +62,22 @@ async function mountPanel(editable: boolean, list: AttachmentDTO[] = []) {
   return wrapper;
 }
 
+function file(name: string, size: number): File {
+  const created = new File(["x"], name);
+  Object.defineProperty(created, "size", { value: size });
+  return created;
+}
+
+/** Report progress through the callback the last upload call received. */
+function reportProgress(sentBytes: number, totalBytes: number) {
+  const calls = api.uploadAttachment.mock.calls;
+  const report = calls[calls.length - 1][2] as (
+    sent: number,
+    total: number,
+  ) => void;
+  report(sentBytes, totalBytes);
+}
+
 function chooseFiles(input: HTMLInputElement, files: File[]) {
   Object.defineProperty(input, "files", {
     configurable: true,
@@ -176,6 +192,27 @@ describe("NoteAttachments read mode", () => {
     expect(wrapper.find("section").exists()).toBe(false);
   });
 
+  it("shows an upload in flight even while the note has no attachments", async () => {
+    api.uploadAttachment.mockReturnValue(deferred<void>().promise);
+    const { wrapper, controller } = mountController(false);
+    await flushPromises();
+    expect(wrapper.find("section").exists()).toBe(false);
+
+    void controller.upload([file("scan.png", 2000)]);
+    await flushPromises();
+    reportProgress(1999, 2000);
+    await flushPromises();
+
+    expect(wrapper.find("section").exists()).toBe(true);
+    expect(wrapper.get(".note-attachments__progress").text()).toContain(
+      "scan.png",
+    );
+    expect(wrapper.get(".note-attachments__percent").text()).toBe("99%");
+    expect(wrapper.get("progress").attributes("aria-label")).toBe(
+      "Uploading scan.png",
+    );
+  });
+
   it("disables only the download buttons whose own download is running", async () => {
     const first = deferred<Blob>();
     const second = deferred<Blob>();
@@ -262,9 +299,10 @@ describe("NoteAttachments edit mode", () => {
   });
 
   it("uploads chosen files and resets the input so the same file can be chosen again", async () => {
-    const upload = deferred<AttachmentDTO>();
+    const upload = deferred<void>();
     api.uploadAttachment.mockReturnValue(upload.promise);
     const wrapper = await mountPanel(true);
+    api.listAttachments.mockResolvedValue([dto(5, "notes.md", 2048)]);
     const input = wrapper.get('input[type="file"]').element as HTMLInputElement;
     const chosen = new File(["x"], "notes.md");
     chooseFiles(input, [chosen]);
@@ -277,19 +315,65 @@ describe("NoteAttachments edit mode", () => {
 
     await wrapper.get('input[type="file"]').trigger("change");
 
-    expect(api.uploadAttachment).toHaveBeenCalledWith("n1", chosen);
+    expect(api.uploadAttachment).toHaveBeenCalledWith(
+      "n1",
+      chosen,
+      expect.any(Function),
+    );
     expect(setValue).toHaveBeenCalledWith("");
     const button = wrapper.get(".note-attachments__attach");
     expect(button.text()).toBe("Uploading…");
     expect(button.attributes("disabled")).toBeDefined();
 
-    upload.resolve(dto(5, "notes.md", 2048));
+    upload.resolve();
     await flushPromises();
 
     expect(wrapper.findAll("ul > li")).toHaveLength(1);
+    expect(wrapper.get("ul > li").text()).toContain("notes.md");
     expect(wrapper.get(".note-attachments__attach").text()).toBe(
       "Attach files",
     );
+  });
+
+  it("shows the file in flight with a whole-number percent and a labelled progress bar", async () => {
+    const upload = deferred<void>();
+    api.uploadAttachment.mockReturnValue(upload.promise);
+    const { wrapper, controller } = mountController(true);
+    await flushPromises();
+    expect(wrapper.find(".note-attachments__progress").exists()).toBe(false);
+
+    void controller.upload([file("report.pdf", 3000)]);
+    await flushPromises();
+
+    const panel = wrapper.get(".note-attachments__progress");
+    expect(panel.text()).toContain("report.pdf");
+    expect(wrapper.get(".note-attachments__percent").text()).toBe("0%");
+    const bar = wrapper.get("progress");
+    expect(bar.attributes("aria-label")).toBe("Uploading report.pdf");
+    expect(bar.attributes("max")).toBe("100");
+    expect(bar.attributes("value")).toBe("0");
+
+    reportProgress(1000, 3000);
+    await flushPromises();
+    expect(wrapper.get(".note-attachments__percent").text()).toBe("33%");
+    expect(wrapper.get("progress").attributes("value")).toBe("33");
+
+    upload.resolve();
+    await flushPromises();
+    expect(wrapper.find(".note-attachments__progress").exists()).toBe(false);
+  });
+
+  it("shows 0% when the total size is reported as zero", async () => {
+    api.uploadAttachment.mockReturnValue(deferred<void>().promise);
+    const { wrapper, controller } = mountController(true);
+    await flushPromises();
+
+    void controller.upload([file("a.pdf", 10)]);
+    await flushPromises();
+    reportProgress(0, 0);
+    await flushPromises();
+
+    expect(wrapper.get(".note-attachments__percent").text()).toBe("0%");
   });
 
   it("ignores a change event with no files", async () => {

@@ -1,7 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
+  absoluteApiURL,
   ApiError,
+  currentAccessToken,
+  refreshAccessToken,
   request,
   requestRaw,
   requestStream,
@@ -414,5 +417,57 @@ describe("http requestStream", () => {
     await requestStream("/notes/events", { signal: controller.signal });
 
     expect(calledInit(fetchMock).signal).toBe(controller.signal);
+  });
+});
+
+describe("http auth helpers for other transports", () => {
+  afterEach(() => {
+    resetAuthHooks();
+    vi.unstubAllEnvs();
+  });
+
+  it("reads the current token through the wired hooks", () => {
+    setAuthHooks({ getToken: () => "access-token", onRefresh: vi.fn() });
+    expect(currentAccessToken()).toBe("access-token");
+  });
+
+  it("has no token when no auth hooks are wired", () => {
+    resetAuthHooks();
+    expect(currentAccessToken()).toBeNull();
+  });
+
+  it("runs the refresh through the wired hooks", async () => {
+    const onRefresh = vi.fn().mockResolvedValue(true);
+    setAuthHooks({ getToken: () => null, onRefresh });
+
+    await expect(refreshAccessToken()).resolves.toBe(true);
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports a failed refresh when the hook rejects", async () => {
+    setAuthHooks({
+      getToken: () => null,
+      onRefresh: vi.fn().mockRejectedValue(new Error("offline")),
+    });
+
+    await expect(refreshAccessToken()).resolves.toBe(false);
+  });
+
+  it("reports a failed refresh when no auth hooks are wired", async () => {
+    resetAuthHooks();
+    await expect(refreshAccessToken()).resolves.toBe(false);
+  });
+
+  it("builds an absolute URL on the page origin from the '/api' default", () => {
+    expect(absoluteApiURL("/notes/n1/attachments/uploads")).toBe(
+      `${window.location.origin}/api/notes/n1/attachments/uploads`,
+    );
+  });
+
+  it("keeps an absolute VITE_API_URL override as it is", () => {
+    vi.stubEnv("VITE_API_URL", "https://api.example.test/");
+    expect(absoluteApiURL("/notes/n1/attachments/uploads")).toBe(
+      "https://api.example.test/notes/n1/attachments/uploads",
+    );
   });
 });

@@ -22,6 +22,13 @@ import { ApiError } from "../../services/http";
 /** Statuses the server uses to reject one file; the batch goes on after them. */
 const PER_FILE_REJECTION_STATUSES: readonly number[] = [400, 413, 415];
 
+/** The file being uploaded and how far it has got. */
+export interface UploadProgressState {
+  name: string;
+  sentBytes: number;
+  totalBytes: number;
+}
+
 function errorDetail(caught: unknown): string {
   return caught instanceof ApiError ? caught.detail : String(caught);
 }
@@ -102,6 +109,7 @@ export function useAttachments(noteId: MaybeRefOrGetter<string | null>) {
   const limits = ref<AttachmentLimitsDTO | null>(null);
   const loading = ref(false);
   const uploading = ref(false);
+  const progress = ref<UploadProgressState | null>(null);
   const error = ref<string | null>(null);
   const removingIds: Ref<ReadonlySet<number>> = ref(new Set<number>());
   const downloadingIds: Ref<ReadonlySet<number>> = ref(new Set<number>());
@@ -145,6 +153,7 @@ export function useAttachments(noteId: MaybeRefOrGetter<string | null>) {
       error.value = null;
       loading.value = false;
       uploading.value = false;
+      progress.value = null;
       removingIds.value = new Set();
       downloadingIds.value = new Set();
       if (id) void load(id, generation);
@@ -181,10 +190,16 @@ export function useAttachments(noteId: MaybeRefOrGetter<string | null>) {
     uploading.value = accepted.length > 0;
     try {
       for (const file of accepted) {
+        progress.value = {
+          name: file.name,
+          sentBytes: 0,
+          totalBytes: file.size,
+        };
         try {
-          const created = await uploadAttachment(id, file);
-          if (current !== generation) return;
-          attachments.value = [...attachments.value, created];
+          await uploadAttachment(id, file, (sentBytes, totalBytes) => {
+            if (current !== generation) return;
+            progress.value = { name: file.name, sentBytes, totalBytes };
+          });
         } catch (caught) {
           // A rejection of this one file is recorded and the batch goes on;
           // any other failure ends the batch.
@@ -196,13 +211,22 @@ export function useAttachments(noteId: MaybeRefOrGetter<string | null>) {
           }
           if (current !== generation) return;
           messages.push(`"${file.name}": ${caught.detail}`);
+          continue;
         }
+        // The upload returns no attachment; the server's list has it.
+        if (current !== generation) return;
+        const list = await listAttachments(id);
+        if (current !== generation) return;
+        attachments.value = list;
       }
     } catch (caught) {
       if (current !== generation) return;
       messages.push(errorDetail(caught));
     } finally {
-      if (current === generation) uploading.value = false;
+      if (current === generation) {
+        uploading.value = false;
+        progress.value = null;
+      }
     }
 
     if (current === generation && messages.length > 0) {
@@ -256,6 +280,7 @@ export function useAttachments(noteId: MaybeRefOrGetter<string | null>) {
     limits,
     loading,
     uploading,
+    progress,
     error,
     removingIds,
     downloadingIds,
