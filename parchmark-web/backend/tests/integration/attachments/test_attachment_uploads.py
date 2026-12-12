@@ -19,7 +19,7 @@ from fastapi import HTTPException, status
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.requests import ClientDisconnect
 
 from app import attachment_settings
@@ -519,12 +519,14 @@ def _patch_in_pieces(
     *,
     declare_length: bool = True,
     as_piece_is_taken: Callable[[int], None] | None = None,
+    stops_after: int | None = None,
 ) -> tuple[int, int]:
     """Send a PATCH into the ASGI app with its body in separate messages, as a server delivers it.
 
     Returns the response status and how many body messages the app had taken
     when it started to answer. The HTTP test client cannot show the second
-    number: it hands the app the whole body at once.
+    number: it hands the app the whole body at once. With ``stops_after`` the
+    client sends that many pieces and then nothing more.
     """
     request_headers = {"host": "testserver", **tus.TUS, **headers}
     if declare_length:
@@ -550,7 +552,7 @@ def _patch_in_pieces(
 
         async def receive() -> dict[str, object]:
             index = result["taken"]
-            if index == len(pieces):
+            if index == len(pieces) or index == stops_after:
                 # The body has ended: like a server, say nothing more until the answer is out.
                 await answered.wait()
                 return {"type": "http.disconnect"}
@@ -665,6 +667,54 @@ class TestRefusedRequestBody:
 
         assert (answer, taken) == (status.HTTP_409_CONFLICT, 0)
 
+    def test_a_refused_body_that_stops_arriving_is_not_waited_for(
+        self, client: TestClient, auth_headers, sample_note, monkeypatch: pytest.MonkeyPatch
+    ):
+        from app.routers import attachment_uploads
+
+        monkeypatch.setattr(attachment_uploads, "REFUSED_BODY_SECONDS", 0.05)
+        url = _created(client, auth_headers)
+
+        answer, taken = _patch_in_pieces(
+            client, url, self._headers(auth_headers, **{"Upload-Offset": "5"}), self.PIECES, stops_after=1
+        )
+
+        assert (answer, taken) == (status.HTTP_409_CONFLICT, 1)
+
+    def test_no_database_session_is_open_while_a_refused_body_is_read(
+        self, client: TestClient, auth_headers, sample_note, test_async_db_session, monkeypatch: pytest.MonkeyPatch
+    ):
+        """The client sets the pace of the body, so a session held meanwhile would keep a pool connection waiting."""
+        from app.database.database import get_async_db
+        from app.main import app
+
+        open_sessions = 0
+        open_as_each_piece_is_taken: list[int] = []
+
+        async def counted_db() -> AsyncIterator[AsyncSession]:
+            nonlocal open_sessions
+            session = test_async_db_session()
+            open_sessions += 1
+            try:
+                yield session
+            finally:
+                await session.close()
+                open_sessions -= 1
+
+        url = _created(client, auth_headers)
+        monkeypatch.setitem(app.dependency_overrides, get_async_db, counted_db)
+
+        answer, taken = _patch_in_pieces(
+            client,
+            url,
+            self._headers(auth_headers, **{"Upload-Offset": "5"}),
+            self.PIECES,
+            as_piece_is_taken=lambda _index: open_as_each_piece_is_taken.append(open_sessions),
+        )
+
+        assert (answer, taken) == (status.HTTP_409_CONFLICT, len(self.PIECES))
+        assert open_as_each_piece_is_taken == [0, 0, 0]
+
     def test_an_accepted_request_is_stored_from_its_pieces(self, client: TestClient, auth_headers, sample_note):
         url = _created(client, auth_headers, length=300)
 
@@ -672,6 +722,28 @@ class TestRefusedRequestBody:
 
         assert (answer, taken) == (status.HTTP_204_NO_CONTENT, len(self.PIECES))
         assert _offset(client, auth_headers, url) == 300
+
+
+class TestDownloadStream:
+    async def test_the_request_session_is_released_before_the_file_is_streamed(
+        self, test_db_session: AsyncSession, sample_user: User, sample_note: Note, test_async_db_engine
+    ):
+        """The client sets the pace of a download, so the session that checked the request must not wait with it."""
+        from app.services import attachment_service
+        from app.services import attachment_upload_service as uploads
+
+        created = await uploads.create_upload(
+            test_db_session, sample_user, NOTE_ID, str(len(DATA)), None, tus.filename_metadata("report.pdf")
+        )
+        await uploads.append_to_upload(test_db_session, sample_user, NOTE_ID, created.id, 0, _pieces(DATA))
+        session_factory = async_sessionmaker(test_async_db_engine, expire_on_commit=False)
+
+        response = await attachment_service.download_attachment(
+            test_db_session, session_factory, sample_user, NOTE_ID, created.id
+        )
+
+        assert not test_db_session.in_transaction()
+        assert b"".join([bytes(piece) async for piece in response.body_iterator]) == DATA
 
 
 class TestTermination:

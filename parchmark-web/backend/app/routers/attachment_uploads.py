@@ -12,11 +12,12 @@ The request body of PATCH is never declared as a parameter: FastAPI would read
 it whole before the handler runs. The handler reads ``request.stream()`` after
 the token and the note have been checked, so nothing is stored for a request
 that is refused. A refused request is still read to its end before the answer
-goes out (see ``TusRoute``).
+goes out (see ``TusRoute.handle``).
 
 The business logic lives in ``app.services.attachment_upload_service``.
 """
 
+import asyncio
 from collections.abc import Callable, Coroutine
 from email.utils import format_datetime
 from typing import Any
@@ -24,7 +25,8 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.routing import APIRoute
 from sqlalchemy.ext.asyncio import AsyncSession
-from starlette.types import Message, Receive
+from starlette.datastructures import Headers
+from starlette.types import Message, Receive, Scope, Send
 
 from app import attachment_settings
 from app.auth.dependencies import get_current_user
@@ -37,14 +39,16 @@ TUS_VERSION = "1.0.0"
 TUS_EXTENSIONS = "creation,expiration,termination"
 PATCH_CONTENT_TYPE = "application/offset+octet-stream"
 
-# A request that fails is read to its end before it is answered when it declares
-# at most this many bytes. A longer body, or one of undeclared length, is
-# answered at once. The UI sends 16 MiB a request.
+# A request that is refused is read to its end before it is answered, when it
+# declares at most this many bytes and they arrive within this many seconds. A
+# longer body, one of undeclared length, or one that stops arriving is answered
+# without the rest. The UI sends 16 MiB a request.
 REFUSED_BODY_LIMIT = 64 * 1024 * 1024
+REFUSED_BODY_SECONDS = 30.0
 
 
-def _declared_length(request: Request) -> int | None:
-    declared = request.headers.get("content-length")
+def _declared_length(headers: Headers) -> int | None:
+    declared = headers.get("content-length")
     return int(declared) if declared is not None and declared.isascii() and declared.isdigit() else None
 
 
@@ -73,20 +77,50 @@ class TusRoute(APIRoute):
     refused with 412 before anything else looks at it. Every response, errors
     included, names that version. OPTIONS is exempt from the request rule.
 
-    A request that fails is answered only after the rest of its body has been
-    read and dropped. The token, the offset and the upload are checked before
-    the body is touched, so the answer is ready while the client is still
-    sending. A proxy that is cut off in the middle of sending reports an error
-    of its own, and the client never learns why the request was refused: it
-    cannot refresh its token on a 401 or ask for the offset again on a 409.
+    A request that is refused is answered only after the rest of its body has
+    been read and dropped (see ``handle``).
     """
+
+    async def handle(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """Run the route, and hold back the answer to a refused request until its body has been read.
+
+        The token, the offset and the upload are checked before the body is
+        touched, so the answer is ready while the client is still sending. A
+        proxy that is cut off in the middle of sending reports an error of its
+        own, and the client never learns why the request was refused: it cannot
+        refresh its token on a 401 or ask for the offset again on a 409.
+
+        The body is read here, around the route, and not in its handler: by now
+        the route's dependencies are closed, so no database session waits while
+        a client takes its time to send.
+        """
+        body = _RequestBody(receive)
+        length = _declared_length(Headers(scope=scope))
+
+        async def read_refused_body() -> None:
+            if length is None or length > REFUSED_BODY_LIMIT:
+                return
+            try:
+                async with asyncio.timeout(REFUSED_BODY_SECONDS):
+                    await body.read_to_end()
+            except TimeoutError:
+                pass
+
+        async def send_after_the_body(message: Message) -> None:
+            if message["type"] == "http.response.start" and message["status"] >= status.HTTP_400_BAD_REQUEST:
+                await read_refused_body()
+            await send(message)
+
+        try:
+            await super().handle(scope, body, send_after_the_body)
+        except Exception:
+            await read_refused_body()
+            raise
 
     def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
         handler = super().get_route_handler()
 
         async def tus_handler(request: Request) -> Response:
-            body = _RequestBody(request.receive)
-            request = Request(request.scope, body)
             try:
                 if request.method != "OPTIONS" and request.headers.get("tus-resumable") != TUS_VERSION:
                     raise HTTPException(
@@ -95,12 +129,8 @@ class TusRoute(APIRoute):
                         headers={"Tus-Version": TUS_VERSION},
                     )
                 response = await handler(request)
-            except Exception as error:
-                length = _declared_length(request)
-                if length is not None and length <= REFUSED_BODY_LIMIT:
-                    await body.read_to_end()
-                if isinstance(error, HTTPException):
-                    error.headers = {**(error.headers or {}), "Tus-Resumable": TUS_VERSION}
+            except HTTPException as error:
+                error.headers = {**(error.headers or {}), "Tus-Resumable": TUS_VERSION}
                 raise
             response.headers["Tus-Resumable"] = TUS_VERSION
             return response
@@ -175,7 +205,7 @@ async def _append(request: Request, note_id: str, upload_id: int, current_user: 
         )
     offset = uploads.whole_number(request.headers.get("upload-offset"), "Upload-Offset")
     state = await uploads.append_to_upload(
-        db, current_user, note_id, upload_id, offset, request.stream(), _declared_length(request)
+        db, current_user, note_id, upload_id, offset, request.stream(), _declared_length(request.headers)
     )
     return Response(status_code=status.HTTP_204_NO_CONTENT, headers=_progress_headers(state))
 

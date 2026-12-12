@@ -212,6 +212,10 @@ async def download_attachment(
     attachment = result.one_or_none()
     if attachment is None:
         raise _attachment_not_found()
+    # The client sets the pace of the response, and this session stays open
+    # until the last byte is out: end its transaction now, so its connection
+    # goes back to the pool. Each chunk is read through a session of its own.
+    await db.commit()
     # Content-Type goes in headers, not media_type, so no charset is appended to text types.
     return StreamingResponse(
         _stream_chunks(session_factory, attachment.id),
