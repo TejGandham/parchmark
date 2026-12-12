@@ -319,6 +319,7 @@ describe("NoteAttachments edit mode", () => {
       "n1",
       chosen,
       expect.any(Function),
+      expect.any(AbortSignal),
     );
     expect(setValue).toHaveBeenCalledWith("");
     const button = wrapper.get(".note-attachments__attach");
@@ -361,6 +362,33 @@ describe("NoteAttachments edit mode", () => {
     upload.resolve();
     await flushPromises();
     expect(wrapper.find(".note-attachments__progress").exists()).toBe(false);
+  });
+
+  it("hides an upload on another note and shows it again, still blocking a second pick, on return", async () => {
+    api.uploadAttachment.mockReturnValue(deferred<void>().promise);
+    const { wrapper, controller, noteId } = mountController(true);
+    await flushPromises();
+
+    void controller.upload([file("big.zip", 3000)]);
+    await flushPromises();
+    reportProgress(1500, 3000);
+
+    noteId.value = "n2";
+    await flushPromises();
+    expect(wrapper.find(".note-attachments__progress").exists()).toBe(false);
+    expect(
+      wrapper.get(".note-attachments__attach").attributes("disabled"),
+    ).toBeUndefined();
+
+    noteId.value = "n1";
+    await flushPromises();
+    expect(wrapper.get(".note-attachments__progress").text()).toContain(
+      "big.zip",
+    );
+    expect(wrapper.get(".note-attachments__percent").text()).toBe("50%");
+    const button = wrapper.get(".note-attachments__attach");
+    expect(button.text()).toBe("Uploading…");
+    expect(button.attributes("disabled")).toBeDefined();
   });
 
   it("shows 0% when the total size is reported as zero", async () => {

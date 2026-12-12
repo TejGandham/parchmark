@@ -417,7 +417,7 @@ describe("AppShell", () => {
 
     expect(wrapper.getComponent(NoteAttachments).props("editable")).toBe(false);
     expect(wrapper.get('.note-attachments [role="alert"]').text()).toBe(
-      "Storage is unavailable",
+      '"late.pdf": Storage is unavailable',
     );
   });
 

@@ -5,6 +5,7 @@ import type {
   PreviousUpload,
   UploadOptions,
 } from "tus-js-client";
+import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -25,6 +26,7 @@ interface FakeUpload {
   findPreviousUploads: ReturnType<typeof vi.fn>;
   resumeFromPreviousUpload: ReturnType<typeof vi.fn>;
   start: ReturnType<typeof vi.fn>;
+  abort: ReturnType<typeof vi.fn>;
 }
 
 const tus = vi.hoisted(() => ({
@@ -43,6 +45,7 @@ vi.mock("tus-js-client", () => ({
     this.findPreviousUploads = vi.fn(() => Promise.resolve(tus.previous));
     this.resumeFromPreviousUpload = vi.fn();
     this.start = vi.fn();
+    this.abort = vi.fn(() => Promise.resolve());
     tus.uploads.push(this);
   }),
 }));
@@ -91,14 +94,40 @@ function fakeResponse(status: number, body = ""): HttpResponse {
 function tusError(
   request: HttpRequest | null,
   response: HttpResponse | null,
+  causingError: Error | null = null,
 ): DetailedError {
   const error = new Error(
     "tus: unexpected response, response text: secret body",
   ) as DetailedError;
   error.originalRequest = request as HttpRequest;
   error.originalResponse = response;
-  error.causingError = null;
+  error.causingError = causingError;
   return error;
+}
+
+/**
+ * Pass an offset request and its response through `onAfterResponse` and
+ * return the error tus-js-client builds when that callback throws: no
+ * response, and the thrown error as its cause.
+ */
+async function refusedOffset(
+  options: UploadOptions,
+  status: number,
+): Promise<DetailedError> {
+  const req = fakeRequest("HEAD");
+  const thrown = await Promise.resolve(
+    options.onAfterResponse!(req, fakeResponse(status)),
+  ).then(
+    () => {
+      throw new Error(`HTTP ${status} to the offset request was let through.`);
+    },
+    (caught: unknown) => caught as Error,
+  );
+  return tusError(req, null, thrown);
+}
+
+function sha256(bytes: Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("hex");
 }
 
 function previousUpload(creationTime: string, url: string): PreviousUpload {
@@ -357,6 +386,7 @@ describe("resumable attachment upload", () => {
         );
         this.resumeFromPreviousUpload = vi.fn();
         this.start = vi.fn();
+        this.abort = vi.fn(() => Promise.resolve());
         tus.uploads.push(this);
       } as never,
     );
@@ -514,20 +544,73 @@ describe("resumable attachment upload", () => {
     expect(retried.headers.Authorization).toBe("Bearer fresh-token");
   });
 
-  it("lets a 401 to the offset request through when the refresh fails", async () => {
+  it("fails a 401 to the offset request when the refresh fails, and does not try it again", async () => {
     onRefresh.mockResolvedValue(false);
     void uploadAttachment("note-1", file);
     const tusUpload = await started();
 
-    await expect(
-      tusUpload.options.onAfterResponse!(
-        fakeRequest("HEAD"),
-        fakeResponse(401),
-      ),
-    ).resolves.toBeUndefined();
+    const error = await refusedOffset(tusUpload.options, 401);
+
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+    expect(tusUpload.options.onShouldRetry!(error, 0, tusUpload.options)).toBe(
+      false,
+    );
   });
 
-  it.each([404, 410, 423])(
+  it("tries a 401 to the offset request again once its refresh worked", async () => {
+    void uploadAttachment("note-1", file);
+    const tusUpload = await started();
+
+    const error = await refusedOffset(tusUpload.options, 401);
+
+    expect(tusUpload.options.onShouldRetry!(error, 0, tusUpload.options)).toBe(
+      true,
+    );
+  });
+
+  it("does not refresh again or retry when the retried offset request also gets 401", async () => {
+    void uploadAttachment("note-1", file);
+    const tusUpload = await started();
+
+    await refusedOffset(tusUpload.options, 401);
+    const again = await refusedOffset(tusUpload.options, 401);
+
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+    expect(tusUpload.options.onShouldRetry!(again, 1, tusUpload.options)).toBe(
+      false,
+    );
+  });
+
+  it.each([400, 403, 409, 429, 500, 503])(
+    "fails an offset request answered %s and lets the retry rule try it again",
+    async (status) => {
+      void uploadAttachment("note-1", file);
+      const tusUpload = await started();
+
+      const error = await refusedOffset(tusUpload.options, status);
+
+      expect(
+        tusUpload.options.onShouldRetry!(error, 0, tusUpload.options),
+      ).toBe(true);
+      expect(onRefresh).not.toHaveBeenCalled();
+    },
+  );
+
+  it("rejects with the status of a refused offset request", async () => {
+    const upload = uploadAttachment("note-1", file);
+    const tusUpload = await started();
+
+    tusUpload.options.onError!(await refusedOffset(tusUpload.options, 403));
+
+    await expect(upload).rejects.toBeInstanceOf(ApiError);
+    await expect(upload).rejects.toMatchObject({
+      status: 403,
+      detail:
+        "The upload stopped (HTTP 403). Choose the file again to continue it.",
+    });
+  });
+
+  it.each([200, 204, 404, 410, 423])(
     "lets an offset request answered %s through to tus-js-client",
     async (status) => {
       void uploadAttachment("note-1", file);
@@ -659,5 +742,268 @@ describe("resumable attachment upload", () => {
       detail:
         "The upload could not reach the server. Choose the file again to continue it.",
     });
+  });
+});
+
+describe("stopping an upload", () => {
+  const file = new File(["%PDF"], "report.pdf", { type: "application/pdf" });
+
+  beforeEach(() => {
+    tus.uploads = [];
+    tus.previous = [];
+    setAuthHooks({ getToken: () => "access-token", onRefresh: vi.fn() });
+  });
+
+  afterEach(() => {
+    resetAuthHooks();
+    vi.restoreAllMocks();
+  });
+
+  it("sends nothing and rejects with the reason when the signal is already aborted", async () => {
+    const controller = new AbortController();
+    const reason = new Error("gone");
+    controller.abort(reason);
+
+    await expect(
+      uploadAttachment("note-1", file, undefined, controller.signal),
+    ).rejects.toBe(reason);
+    expect(tus.uploads).toHaveLength(0);
+  });
+
+  it("aborts the running upload, keeps its record and rejects with the reason", async () => {
+    const controller = new AbortController();
+    const reason = new Error("signed out");
+    const upload = uploadAttachment(
+      "note-1",
+      file,
+      undefined,
+      controller.signal,
+    );
+    const tusUpload = await started();
+
+    controller.abort(reason);
+
+    await expect(upload).rejects.toBe(reason);
+    expect(tusUpload.abort).toHaveBeenCalledWith(false);
+  });
+
+  it.each([
+    ["found", () => Promise.resolve([] as PreviousUpload[])],
+    ["unreadable", () => Promise.reject(new Error("storage blocked"))],
+  ])(
+    "does not start when the signal aborts while the earlier uploads are looked up (%s)",
+    async (_label, outcome) => {
+      let finish!: () => void;
+      const lookup = new Promise<void>((resolve) => (finish = resolve));
+      vi.mocked((await import("tus-js-client")).Upload).mockImplementationOnce(
+        function (this: FakeUpload, file: File, options: UploadOptions) {
+          this.file = file;
+          this.options = options;
+          this.findPreviousUploads = vi.fn(() => lookup.then(outcome));
+          this.resumeFromPreviousUpload = vi.fn();
+          this.start = vi.fn();
+          this.abort = vi.fn(() => Promise.resolve());
+          tus.uploads.push(this);
+        } as never,
+      );
+      const controller = new AbortController();
+      const reason = new Error("note closed");
+      const upload = uploadAttachment(
+        "note-1",
+        file,
+        undefined,
+        controller.signal,
+      );
+
+      controller.abort(reason);
+      finish();
+      await expect(upload).rejects.toBe(reason);
+      await lookup.then(outcome).catch(() => undefined);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      expect(lastUpload().start).not.toHaveBeenCalled();
+      expect(lastUpload().resumeFromPreviousUpload).not.toHaveBeenCalled();
+    },
+  );
+
+  it("refuses to send a request and to retry once the signal has aborted", async () => {
+    const controller = new AbortController();
+    const upload = uploadAttachment(
+      "note-1",
+      file,
+      undefined,
+      controller.signal,
+    );
+    const tusUpload = await started();
+    controller.abort(new Error("stop"));
+    await upload.catch(() => undefined);
+
+    const req = fakeRequest("HEAD");
+    expect(() => tusUpload.options.onBeforeRequest!(req)).toThrow(
+      "The upload was stopped.",
+    );
+    expect(req.headers.Authorization).toBeUndefined();
+    expect(tusUpload.abort).toHaveBeenLastCalledWith(false);
+    expect(
+      tusUpload.options.onShouldRetry!(
+        tusError(req, null),
+        0,
+        tusUpload.options,
+      ),
+    ).toBe(false);
+  });
+
+  it("stops listening to the signal once the upload has finished", async () => {
+    const controller = new AbortController();
+    const upload = uploadAttachment(
+      "note-1",
+      file,
+      undefined,
+      controller.signal,
+    );
+    const tusUpload = await started();
+    tusUpload.options.onSuccess!({ lastResponse: fakeResponse(204) });
+    await expect(upload).resolves.toBeUndefined();
+
+    controller.abort(new Error("late"));
+
+    expect(tusUpload.abort).not.toHaveBeenCalled();
+  });
+
+  it("stops listening to the signal once the upload has failed", async () => {
+    const controller = new AbortController();
+    const upload = uploadAttachment(
+      "note-1",
+      file,
+      undefined,
+      controller.signal,
+    );
+    const tusUpload = await started();
+    tusUpload.options.onError!(tusError(fakeRequest("PATCH"), null));
+    await expect(upload).rejects.toMatchObject({ status: 0 });
+
+    controller.abort(new Error("late"));
+
+    expect(tusUpload.abort).not.toHaveBeenCalled();
+  });
+});
+
+describe("upload fingerprint", () => {
+  const MIB = 1024 * 1024;
+  const endpoint = `${window.location.origin}/api/notes/note-1/attachments/uploads`;
+
+  beforeEach(() => {
+    tus.uploads = [];
+    tus.previous = [];
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  function bytes(size: number, fill = 7): Uint8Array<ArrayBuffer> {
+    return new Uint8Array(size).fill(fill);
+  }
+
+  function binary(content: Uint8Array<ArrayBuffer>, name = "data.zip"): File {
+    return new File([content], name, {
+      type: "application/zip",
+      lastModified: 1234,
+    });
+  }
+
+  async function fingerprintOf(file: File, noteId = "note-1"): Promise<string> {
+    void uploadAttachment(noteId, file);
+    const tusUpload = await started();
+    return tusUpload.options.fingerprint!(file, tusUpload.options);
+  }
+
+  it("is the name, type, size, modification time, endpoint and a SHA-256 of the whole content for a small file", async () => {
+    const content = new TextEncoder().encode("%PDF-1.7 body");
+    const file = new File([content], "report.pdf", {
+      type: "application/pdf",
+      lastModified: 1000,
+    });
+
+    expect(await fingerprintOf(file)).toBe(
+      [
+        "tus-br",
+        "report.pdf",
+        "application/pdf",
+        content.length,
+        1000,
+        endpoint,
+        sha256(content),
+      ].join("-"),
+    );
+  });
+
+  it("hashes the whole file at exactly 2 MiB, so a change in the middle counts", async () => {
+    const first = bytes(2 * MIB);
+    const second = bytes(2 * MIB);
+    second[MIB] = 9;
+
+    const one = await fingerprintOf(binary(first));
+    const two = await fingerprintOf(binary(second));
+
+    expect(one).not.toBe(two);
+    expect(one.endsWith(sha256(first))).toBe(true);
+  });
+
+  it("hashes the first and the last MiB of a larger file", async () => {
+    const content = bytes(2 * MIB + 1);
+    content[0] = 1;
+    content[2 * MIB] = 2;
+    const middleChanged = content.slice();
+    middleChanged[MIB] = 9;
+    const sample = new Uint8Array(2 * MIB);
+    sample.set(content.subarray(0, MIB), 0);
+    sample.set(content.subarray(MIB + 1), MIB);
+
+    const one = await fingerprintOf(binary(content));
+    const two = await fingerprintOf(binary(middleChanged));
+
+    expect(one.endsWith(`-${sha256(sample)}`)).toBe(true);
+    expect(two).toBe(one);
+  });
+
+  it("differs for two files alike in everything but content", async () => {
+    const one = await fingerprintOf(binary(bytes(16, 1)));
+    const two = await fingerprintOf(binary(bytes(16, 2)));
+
+    expect(one).not.toBe(two);
+  });
+
+  it("differs for the same file on another note", async () => {
+    const file = binary(bytes(16));
+
+    const one = await fingerprintOf(file, "note-1");
+    const two = await fingerprintOf(file, "note-2");
+
+    expect(one).toContain("/notes/note-1/");
+    expect(two).toContain("/notes/note-2/");
+    expect(one).not.toBe(two);
+  });
+
+  it("reads the file once however often tus asks", async () => {
+    const file = binary(bytes(16));
+    const slice = vi.spyOn(file, "slice");
+    void uploadAttachment("note-1", file);
+    const tusUpload = await started();
+
+    const first = await tusUpload.options.fingerprint!(file, tusUpload.options);
+    const again = await tusUpload.options.fingerprint!(file, tusUpload.options);
+
+    expect(again).toBe(first);
+    expect(slice).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves the digest out where crypto.subtle is missing", async () => {
+    vi.stubGlobal("crypto", {});
+    const file = binary(bytes(16));
+
+    expect(await fingerprintOf(file)).toBe(
+      ["tus-br", "data.zip", "application/zip", 16, 1234, endpoint].join("-"),
+    );
   });
 });

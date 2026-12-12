@@ -112,8 +112,43 @@ function mostRecent(previous: PreviousUpload[]): PreviousUpload | null {
   return latest;
 }
 
+/**
+ * Thrown from `onAfterResponse` for an answer to the offset request (HEAD)
+ * that tus-js-client must not see. tus reads any answer other than a 2xx or a
+ * 423 as "the upload is gone": it deletes the stored resume record and starts
+ * a new upload from zero. Only 404 and 410 say that. A thrown error reaches
+ * tus as a failed request instead, which keeps the record and goes to the
+ * retry rule; tus keeps it as the `causingError` of the error it reports.
+ */
+class OffsetRequestRefused extends Error {
+  readonly status: number;
+
+  constructor(status: number) {
+    super(`The offset request was refused (HTTP ${status}).`);
+    this.name = "OffsetRequestRefused";
+    this.status = status;
+  }
+}
+
+/** Answers to the offset request that tus-js-client may act on itself. */
+function offsetAnswerForTus(status: number): boolean {
+  return (
+    (status >= 200 && status < 300) ||
+    status === 404 ||
+    status === 410 ||
+    status === 423
+  );
+}
+
 function responseOf(error: Error | DetailedError): HttpResponse | null {
   return "originalResponse" in error ? (error.originalResponse ?? null) : null;
+}
+
+function offsetRefusalOf(
+  error: Error | DetailedError,
+): OffsetRequestRefused | null {
+  const cause = "causingError" in error ? error.causingError : null;
+  return cause instanceof OffsetRequestRefused ? cause : null;
 }
 
 /**
@@ -124,6 +159,13 @@ function responseOf(error: Error | DetailedError): HttpResponse | null {
 function toUploadError(error: Error | DetailedError): ApiError {
   const response = responseOf(error);
   if (response === null) {
+    const refusal = offsetRefusalOf(error);
+    if (refusal !== null) {
+      return new ApiError(
+        refusal.status,
+        `The upload stopped (HTTP ${refusal.status}). Choose the file again to continue it.`,
+      );
+    }
     return new ApiError(
       0,
       "The upload could not reach the server. Choose the file again to continue it.",
@@ -142,6 +184,58 @@ function toUploadError(error: Error | DetailedError): ApiError {
   return new ApiError(status, detail);
 }
 
+/** Files up to this size are hashed whole for the fingerprint. */
+const FINGERPRINT_WHOLE_FILE_BYTES = 2 * 1024 * 1024;
+
+/** Bytes hashed from each end of a larger file. */
+const FINGERPRINT_EDGE_BYTES = 1024 * 1024;
+
+/** SHA-256 of `file`'s content sample as lower-case hex. */
+async function contentDigest(
+  file: File,
+  subtle: SubtleCrypto,
+): Promise<string> {
+  const sample =
+    file.size <= FINGERPRINT_WHOLE_FILE_BYTES
+      ? file.slice()
+      : new Blob([
+          file.slice(0, FINGERPRINT_EDGE_BYTES),
+          file.slice(file.size - FINGERPRINT_EDGE_BYTES),
+        ]);
+  const digest = await subtle.digest("SHA-256", await sample.arrayBuffer());
+  return Array.from(new Uint8Array(digest), (byte) =>
+    byte.toString(16).padStart(2, "0"),
+  ).join("");
+}
+
+/**
+ * The key a resume record is stored under. tus-js-client's own fingerprint is
+ * the name, type, size, modification time and endpoint, so two different
+ * files alike in those would continue each other's upload and store spliced
+ * bytes. This one adds a SHA-256 of the content: the whole file up to 2 MiB,
+ * otherwise its first and last MiB. The endpoint holds the note id, so the
+ * same file on another note never continues this upload.
+ *
+ * `crypto.subtle` exists only in a secure context (HTTPS or localhost).
+ * Without it the fingerprint has no digest and is as weak as the library's.
+ */
+async function uploadFingerprint(
+  file: File,
+  endpoint: string,
+): Promise<string> {
+  const parts: (string | number)[] = [
+    "tus-br",
+    file.name,
+    file.type,
+    file.size,
+    file.lastModified,
+    endpoint,
+  ];
+  const subtle = globalThis.crypto?.subtle;
+  if (subtle) parts.push(await contentDigest(file, subtle));
+  return parts.join("-");
+}
+
 /**
  * Upload one file to a note with the tus resumable upload protocol, through
  * `POST /notes/{note_id}/attachments/uploads` and `PATCH` on the upload URL
@@ -150,61 +244,84 @@ function toUploadError(error: Error | DetailedError): ApiError {
  * Resolves when the server has the whole file; the new attachment then shows
  * up in {@link listAttachments}. Rejects with an {@link ApiError}, status 0
  * when no response arrived.
+ *
+ * When `signal` aborts, the upload stops, sends nothing more and keeps its
+ * resume record, and the promise rejects with `signal.reason`.
  */
 export function uploadAttachment(
   noteId: string,
   file: File,
   onProgress?: UploadProgress,
+  signal?: AbortSignal,
 ): Promise<void> {
   return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason);
+      return;
+    }
+
     // One refresh per run of 401s: a request that gets past the auth check
     // allows the next 401 its own refresh, so a long upload can outlive more
-    // than one token. The result is kept per request, because tus may act on
-    // a failed HEAD without asking whether to retry.
+    // than one token. The result is kept per request, so the retry rule can
+    // tell a 401 whose refresh worked from one whose refresh failed.
     let refreshUsed = false;
     const refreshed = new WeakMap<HttpRequest, boolean>();
 
+    const endpoint = absoluteApiURL(`/notes/${noteId}/attachments/uploads`);
+    // tus asks for the fingerprint before each start, so before every retry;
+    // the file is read and hashed once.
+    let fingerprint: Promise<string> | null = null;
+
     const upload = new Upload(file, {
-      endpoint: absoluteApiURL(`/notes/${noteId}/attachments/uploads`),
+      endpoint,
       metadata: { filename: file.name },
       chunkSize: UPLOAD_CHUNK_BYTES,
       retryDelays: UPLOAD_RETRY_DELAYS_MS,
       // Picking the same file again after a finished upload makes a new
       // attachment instead of finding the finished one.
       removeFingerprintOnSuccess: true,
+      fingerprint() {
+        fingerprint ??= uploadFingerprint(file, endpoint);
+        return fingerprint;
+      },
       onBeforeRequest(req) {
+        // tus clears its own abort flag when a start that began before the
+        // abort reaches its first request, so the request is refused here.
+        if (signal?.aborted) {
+          void upload.abort(false);
+          throw new Error("The upload was stopped.");
+        }
         const token = currentAccessToken();
         if (token) req.setHeader("Authorization", `Bearer ${token}`);
       },
       async onAfterResponse(req, res) {
         const status = res.getStatus();
-        // tus-js-client reads any answer to its offset request other than a
-        // 2xx or a 423 as "the upload is gone" and starts again from zero. A
-        // 5xx or an expired token says nothing about the upload, so that
-        // request is failed here instead: a failed request is tried again.
         const offsetRequest = req.getMethod() === "HEAD";
         if (status !== 401) {
           refreshUsed = false;
-          if (offsetRequest && status >= 500) {
-            throw new Error(`The offset request failed (HTTP ${status}).`);
+          if (offsetRequest && !offsetAnswerForTus(status)) {
+            throw new OffsetRequestRefused(status);
           }
           return;
         }
-        if (refreshUsed) return;
-        refreshUsed = true;
-        const fresh = await refreshAccessToken();
-        refreshed.set(req, fresh);
-        if (offsetRequest && fresh) {
-          throw new Error("The offset request failed (HTTP 401).");
+        if (refreshUsed) {
+          refreshed.set(req, false);
+        } else {
+          refreshUsed = true;
+          refreshed.set(req, await refreshAccessToken());
         }
+        if (offsetRequest) throw new OffsetRequestRefused(401);
       },
       onShouldRetry(error) {
+        if (signal?.aborted) return false;
         const response = responseOf(error);
-        if (response === null) return true;
-        const status = response.getStatus();
+        const status = response?.getStatus() ?? offsetRefusalOf(error)?.status;
+        // No answer at all: the network or the server is away for a moment.
+        if (status === undefined) return true;
         if (status === 401)
           return refreshed.get(error.originalRequest) === true;
-        if (status >= 500) return true;
+        // A refused offset request says nothing about the upload itself.
+        if (response === null || status >= 500) return true;
         // A 409 from the creation POST means the note is full, not an offset
         // conflict, so no 4xx from it is ever retried.
         return (
@@ -216,20 +333,36 @@ export function uploadAttachment(
         onProgress?.(sentBytes, totalBytes);
       },
       onSuccess() {
+        stopListening();
         resolve();
       },
       onError(error) {
+        stopListening();
         reject(toUploadError(error));
       },
     });
 
+    // tus fires no callback after abort(), so the promise is settled here.
+    // abort(false) keeps the resume record, so the file can continue later.
+    function onAbort(): void {
+      stopListening();
+      void upload.abort(false);
+      reject(signal!.reason);
+    }
+    function stopListening(): void {
+      signal?.removeEventListener("abort", onAbort);
+    }
+    signal?.addEventListener("abort", onAbort);
+
     upload.findPreviousUploads().then(
       (previous) => {
+        if (signal?.aborted) return;
         const latest = mostRecent(previous);
         if (latest !== null) upload.resumeFromPreviousUpload(latest);
         upload.start();
       },
       () => {
+        if (signal?.aborted) return;
         // Without the stored uploads the file starts over.
         upload.start();
       },

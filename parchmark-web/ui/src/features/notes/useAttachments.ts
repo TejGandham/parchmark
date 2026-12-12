@@ -1,6 +1,8 @@
 import {
   computed,
+  onScopeDispose,
   ref,
+  shallowReactive,
   toValue,
   watch,
   type MaybeRefOrGetter,
@@ -29,8 +31,33 @@ export interface UploadProgressState {
   totalBytes: number;
 }
 
+/** The files of one `upload()` call, running on the note it started on. */
+interface Batch {
+  controller: AbortController;
+  progress: Ref<UploadProgressState | null>;
+}
+
 function errorDetail(caught: unknown): string {
   return caught instanceof ApiError ? caught.detail : String(caught);
+}
+
+function isPerFileRejection(caught: unknown): caught is ApiError {
+  return (
+    caught instanceof ApiError &&
+    PER_FILE_REJECTION_STATUSES.includes(caught.status)
+  );
+}
+
+/** The message for a failure that ends a batch: the file, then the files not tried. */
+function batchFailureMessage(
+  file: File,
+  caught: unknown,
+  untried: readonly File[],
+): string {
+  const message = `"${file.name}": ${errorDetail(caught)}`;
+  if (untried.length === 0) return message;
+  const names = untried.map((skipped) => `"${skipped.name}"`).join(", ");
+  return `${message} Not uploaded: ${names}.`;
 }
 
 /** Bytes as whole megabytes (`10`) or with one decimal (`2.5`); 1 MB = 1048576 B. */
@@ -101,15 +128,19 @@ export function saveBlob(blob: Blob, filename: string): void {
  * call, so every panel showing the same note should share one controller.
  * The server's upload limits are read once, when the controller is created;
  * until they arrive (or if they cannot be read) size and count are left to the
- * server. Every action remembers the note it started on and drops its result
- * when another note has become active since.
+ * server. Removing and downloading remember the note they started on and drop
+ * their result when another note has become active since.
+ *
+ * An upload batch belongs to its note and goes on while another note is
+ * shown; `uploading` and `progress` describe the batch of the shown note.
+ * Messages of a batch that ends while its note is hidden are shown the next
+ * time that note is. When the calling scope is disposed (the shell unmounts
+ * on sign-out), every running batch is aborted and no state changes after.
  */
 export function useAttachments(noteId: MaybeRefOrGetter<string | null>) {
   const attachments = ref<AttachmentDTO[]>([]);
   const limits = ref<AttachmentLimitsDTO | null>(null);
   const loading = ref(false);
-  const uploading = ref(false);
-  const progress = ref<UploadProgressState | null>(null);
   const error = ref<string | null>(null);
   const removingIds: Ref<ReadonlySet<number>> = ref(new Set<number>());
   const downloadingIds: Ref<ReadonlySet<number>> = ref(new Set<number>());
@@ -132,6 +163,33 @@ export function useAttachments(noteId: MaybeRefOrGetter<string | null>) {
   // Bumped on every note change; an action whose captured value differs from
   // the current one belongs to a note that is no longer shown.
   let generation = 0;
+  let disposed = false;
+
+  /** Running batches by note id. */
+  const batches = shallowReactive(new Map<string, Batch>());
+  /** Messages of batches that ended while their note was hidden, by note id. */
+  const heldMessages = new Map<string, string>();
+
+  const shownBatch = computed(() => {
+    const id = toValue(noteId);
+    return id ? (batches.get(id) ?? null) : null;
+  });
+  const uploading = computed(() => shownBatch.value !== null);
+  const progress = computed(() => shownBatch.value?.progress.value ?? null);
+
+  function isShown(id: string): boolean {
+    return !disposed && toValue(noteId) === id;
+  }
+
+  onScopeDispose(() => {
+    disposed = true;
+    generation += 1;
+    for (const batch of batches.values()) {
+      batch.controller.abort(
+        new DOMException("The attachments panel closed.", "AbortError"),
+      );
+    }
+  });
 
   async function load(id: string, current: number): Promise<void> {
     loading.value = true;
@@ -152,20 +210,37 @@ export function useAttachments(noteId: MaybeRefOrGetter<string | null>) {
       attachments.value = [];
       error.value = null;
       loading.value = false;
-      uploading.value = false;
-      progress.value = null;
       removingIds.value = new Set();
       downloadingIds.value = new Set();
-      if (id) void load(id, generation);
+      if (!id) return;
+      const held = heldMessages.get(id);
+      if (held !== undefined) {
+        error.value = held;
+        heldMessages.delete(id);
+      }
+      void load(id, generation);
     },
     { immediate: true },
   );
 
+  /**
+   * Reload the list after a stored file. A failure shows the list's error
+   * and leaves the batch going: the file is stored either way.
+   */
+  async function reloadAfterUpload(id: string): Promise<void> {
+    const current = generation;
+    try {
+      const list = await listAttachments(id);
+      if (current === generation) attachments.value = list;
+    } catch (caught) {
+      if (current === generation) error.value = errorDetail(caught);
+    }
+  }
+
   async function upload(files: File[]): Promise<void> {
     const id = toValue(noteId);
-    if (!id) return;
+    if (!id || disposed || batches.has(id)) return;
 
-    const current = generation;
     error.value = null;
     const messages: string[] = [];
     const accepted: File[] = [];
@@ -187,50 +262,72 @@ export function useAttachments(noteId: MaybeRefOrGetter<string | null>) {
       }
     }
 
-    uploading.value = accepted.length > 0;
+    if (accepted.length > 0) {
+      await runBatch(id, accepted, messages);
+      // Disposal aborts the batch; nothing is reported after it.
+      if (disposed) return;
+    }
+    if (messages.length === 0) return;
+
+    const text = messages.join(" ");
+    if (isShown(id)) {
+      error.value = text;
+    } else {
+      const held = heldMessages.get(id);
+      heldMessages.set(id, held === undefined ? text : `${held} ${text}`);
+    }
+  }
+
+  /** Upload `files` to note `id` one at a time, adding their messages to `messages`. */
+  async function runBatch(
+    id: string,
+    files: readonly File[],
+    messages: string[],
+  ): Promise<void> {
+    const batch: Batch = {
+      controller: new AbortController(),
+      progress: ref(null),
+    };
+    const { signal } = batch.controller;
+    batches.set(id, batch);
     try {
-      for (const file of accepted) {
-        progress.value = {
+      for (const [index, file] of files.entries()) {
+        // Disposal can land while the list reloads between two files.
+        if (signal.aborted) return;
+        batch.progress.value = {
           name: file.name,
           sentBytes: 0,
           totalBytes: file.size,
         };
         try {
-          await uploadAttachment(id, file, (sentBytes, totalBytes) => {
-            if (current !== generation) return;
-            progress.value = { name: file.name, sentBytes, totalBytes };
-          });
+          await uploadAttachment(
+            id,
+            file,
+            (sentBytes, totalBytes) => {
+              if (signal.aborted) return;
+              batch.progress.value = { name: file.name, sentBytes, totalBytes };
+            },
+            signal,
+          );
         } catch (caught) {
+          if (signal.aborted) return;
           // A rejection of this one file is recorded and the batch goes on;
           // any other failure ends the batch.
-          if (
-            !(caught instanceof ApiError) ||
-            !PER_FILE_REJECTION_STATUSES.includes(caught.status)
-          ) {
-            throw caught;
+          if (isPerFileRejection(caught)) {
+            messages.push(`"${file.name}": ${caught.detail}`);
+            continue;
           }
-          if (current !== generation) return;
-          messages.push(`"${file.name}": ${caught.detail}`);
-          continue;
+          messages.push(
+            batchFailureMessage(file, caught, files.slice(index + 1)),
+          );
+          return;
         }
-        // The upload returns no attachment; the server's list has it.
-        if (current !== generation) return;
-        const list = await listAttachments(id);
-        if (current !== generation) return;
-        attachments.value = list;
+        // The upload returns no attachment; the server's list has it. A
+        // hidden note's list loads when the note is shown again.
+        if (isShown(id)) await reloadAfterUpload(id);
       }
-    } catch (caught) {
-      if (current !== generation) return;
-      messages.push(errorDetail(caught));
     } finally {
-      if (current === generation) {
-        uploading.value = false;
-        progress.value = null;
-      }
-    }
-
-    if (current === generation && messages.length > 0) {
-      error.value = messages.join(" ");
+      if (!signal.aborted) batches.delete(id);
     }
   }
 
