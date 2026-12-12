@@ -44,8 +44,7 @@ logger = logging.getLogger(__name__)
 
 MAX_FILENAME_LENGTH = 255
 BYTES_PER_MB = 1024 * 1024
-# The largest id the integer primary key holds. A larger number in a URL names no row,
-# and the database driver refuses to send it.
+# The largest id the integer primary key holds.
 MAX_ID = 2**31 - 1
 
 ALLOWED_TYPES: dict[str, str] = {
@@ -198,6 +197,14 @@ async def _stream_chunks(session_factory: async_sessionmaker[AsyncSession], atta
         seq += 1
 
 
+def can_be_an_id(value: int) -> bool:
+    """Whether the integer primary key can hold `value`.
+
+    A number outside that range in a URL names no row, and the database driver refuses to send it.
+    """
+    return -MAX_ID - 1 <= value <= MAX_ID
+
+
 async def download_attachment(
     db: AsyncSession,
     session_factory: async_sessionmaker[AsyncSession],
@@ -207,7 +214,7 @@ async def download_attachment(
 ) -> StreamingResponse:
     """Return the attachment as a streamed download that browsers never render inline."""
     await get_owned_note_or_404(db, current_user, note_id)
-    if attachment_id > MAX_ID:
+    if not can_be_an_id(attachment_id):
         raise _attachment_not_found()
     result = await db.execute(
         select(*_METADATA_COLUMNS).filter(
@@ -237,7 +244,7 @@ async def download_attachment(
 async def delete_attachment(db: AsyncSession, current_user: User, note_id: str, attachment_id: int) -> DeleteResponse:
     """Delete one attachment of the user's note."""
     await get_owned_note_or_404(db, current_user, note_id)
-    if attachment_id > MAX_ID:
+    if not can_be_an_id(attachment_id):
         raise _attachment_not_found()
     try:
         deleted_id = await db.scalar(

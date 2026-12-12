@@ -311,8 +311,11 @@ class TestOffsetReport:
         assert "upload-offset" not in response.headers
         assert response.headers["tus-resumable"] == "1.0.0"
 
-    def test_an_id_larger_than_any_upload_can_have_is_404(self, client: TestClient, auth_headers, sample_note):
-        url = tus.uploads_url(NOTE_ID, 2**31)
+    @pytest.mark.parametrize("upload_id", [2**31, -(2**31) - 1], ids=["above", "below"])
+    def test_an_id_outside_the_range_an_upload_can_have_is_404(
+        self, client: TestClient, auth_headers, sample_note, upload_id: int
+    ):
+        url = tus.uploads_url(NOTE_ID, upload_id)
 
         head = client.head(url, headers={**auth_headers, **tus.TUS})
         patch = tus.patch(client, auth_headers, url, 0, DATA)

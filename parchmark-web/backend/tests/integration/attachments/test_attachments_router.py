@@ -351,9 +351,12 @@ class TestDownload:
         assert response.status_code == status.HTTP_404_NOT_FOUND
         assert response.json()["detail"] == "Attachment not found"
 
-    def test_an_id_larger_than_any_attachment_can_have_is_404(self, client: TestClient, auth_headers, sample_note):
-        download = client.get(_url(attachment_id=2**31), headers=auth_headers)
-        delete = client.delete(_url(attachment_id=2**31), headers=auth_headers)
+    @pytest.mark.parametrize("attachment_id", [2**31, -(2**31) - 1], ids=["above", "below"])
+    def test_an_id_outside_the_range_an_attachment_can_have_is_404(
+        self, client: TestClient, auth_headers, sample_note, attachment_id: int
+    ):
+        download = client.get(_url(attachment_id=attachment_id), headers=auth_headers)
+        delete = client.delete(_url(attachment_id=attachment_id), headers=auth_headers)
 
         assert download.status_code == delete.status_code == status.HTTP_404_NOT_FOUND
         assert download.json()["detail"] == delete.json()["detail"] == "Attachment not found"

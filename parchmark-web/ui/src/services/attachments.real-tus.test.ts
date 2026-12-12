@@ -19,10 +19,14 @@ vi.mock(
   () => import("tus-js-client/lib.esm/browser/index.js"),
 );
 
-/** What the fake server answers: a response, or a request with no answer. */
+/**
+ * What the fake server answers: a response, a request that fails without an
+ * answer, or a request that stays in flight.
+ */
 type Reply =
   | { status: number; headers?: Record<string, string>; body?: string }
-  | "network-error";
+  | "network-error"
+  | "no-answer-yet";
 
 interface SentRequest {
   method: string;
@@ -36,6 +40,8 @@ interface SentRequest {
 const realSetImmediate = globalThis.setImmediate;
 
 let sent: SentRequest[] = [];
+/** Requests whose XHR was aborted, in the order of the abort() calls. */
+let abortedRequests: SentRequest[] = [];
 let server: (request: SentRequest) => Reply = () => "network-error";
 
 /** The parts of `XMLHttpRequest` the tus browser HTTP stack uses. */
@@ -50,6 +56,7 @@ class FakeXMLHttpRequest {
   private requestHeaders: Record<string, string> = {};
   private responseHeaders: Record<string, string> = {};
   private aborted = false;
+  private request: SentRequest | null = null;
 
   open(method: string, url: string): void {
     this.method = method;
@@ -74,11 +81,13 @@ class FakeXMLHttpRequest {
       headers: { ...this.requestHeaders },
       bodyBytes: body?.size ?? 0,
     };
+    this.request = request;
     sent.push(request);
     realSetImmediate(() => {
       // A real XHR fires neither load nor error after abort().
       if (this.aborted) return;
       const reply = server(request);
+      if (reply === "no-answer-yet") return;
       if (reply === "network-error") {
         this.onerror?.(new Event("error"));
         return;
@@ -92,6 +101,7 @@ class FakeXMLHttpRequest {
 
   abort(): void {
     this.aborted = true;
+    if (this.request) abortedRequests.push(this.request);
   }
 }
 
@@ -181,6 +191,7 @@ describe("uploadAttachment with the real tus-js-client", () => {
     vi.stubGlobal("XMLHttpRequest", FakeXMLHttpRequest);
     localStorage.clear();
     sent = [];
+    abortedRequests = [];
     token = "first-token";
     refreshWorks = true;
     refreshCalls = 0;
@@ -376,6 +387,39 @@ describe("uploadAttachment with the real tus-js-client", () => {
 
     expect(outcome).toBe(reason);
     expect(methods()).toEqual(["POST", "PATCH", "HEAD"]);
+    expect(resumeRecords()).toEqual(records);
+  });
+
+  it("aborts the request in flight: its XHR is aborted, the record stays and nothing more is sent", async () => {
+    server = (request) =>
+      request.method === "POST" ? created() : "no-answer-yet";
+    const controller = new AbortController();
+    const reason = new DOMException("Signed out", "AbortError");
+    const upload = uploadAttachment(
+      "n1",
+      pdf("abcd"),
+      undefined,
+      controller.signal,
+    );
+    upload.catch(() => undefined);
+    for (let step = 0; step < 200 && sent.length < 2; step += 1) {
+      await new Promise((resolve) => realSetImmediate(resolve));
+      await vi.advanceTimersByTimeAsync(10);
+    }
+    expect(methods()).toEqual(["POST", "PATCH"]);
+    expect(abortedRequests).toEqual([]);
+    const records = resumeRecords();
+    expect(Object.keys(records)).toHaveLength(1);
+
+    controller.abort(reason);
+    for (let step = 0; step < 50; step += 1) {
+      await new Promise((resolve) => realSetImmediate(resolve));
+      await vi.advanceTimersByTimeAsync(1000);
+    }
+
+    await expect(upload).rejects.toBe(reason);
+    expect(abortedRequests.map((request) => request.method)).toEqual(["PATCH"]);
+    expect(methods()).toEqual(["POST", "PATCH"]);
     expect(resumeRecords()).toEqual(records);
   });
 

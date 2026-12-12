@@ -51,8 +51,8 @@ from app.models.note_attachment import NoteAttachment, NoteAttachmentChunk
 from app.services.attachment_service import (
     BYTES_PER_MB,
     IS_COMPLETE,
-    MAX_ID,
     bad_request,
+    can_be_an_id,
     clean_filename,
     content_type_for,
     database_error,
@@ -168,7 +168,7 @@ def _state(row: Row[Any]) -> UploadState:
 
 
 async def _load(db: AsyncSession, note_id: str, upload_id: int) -> UploadState:
-    if upload_id > MAX_ID:
+    if not can_be_an_id(upload_id):
         raise _upload_not_found()
     result = await db.execute(
         select(*_STATE_COLUMNS).filter(
@@ -328,7 +328,7 @@ async def append_to_upload(
 async def terminate_upload(db: AsyncSession, current_user: User, note_id: str, upload_id: int) -> None:
     """Delete the upload and the bytes stored for it, finished or not."""
     await get_owned_note_or_404(db, current_user, note_id)
-    if upload_id > MAX_ID:
+    if not can_be_an_id(upload_id):
         raise _upload_not_found()
     try:
         deleted_id = await db.scalar(
