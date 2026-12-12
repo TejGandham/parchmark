@@ -86,7 +86,16 @@ def _attachment_not_found() -> HTTPException:
 
 
 def _database_error(action: str, error: SQLAlchemyError) -> HTTPException:
-    logger.error(f"Failed to {action}: {error}")
+    """Log a database failure and return the 500 to raise.
+
+    Only the exception type and, when the driver gives one, the SQLSTATE are
+    logged. The exception text is left out: for a failed INSERT it holds the
+    statement's bound values (the filename and the start of the file bytes),
+    and a constraint violation can echo the whole failing row.
+    """
+    sqlstate = getattr(getattr(error, "orig", None), "sqlstate", None)
+    summary = type(error).__name__ + (f" (SQLSTATE {sqlstate})" if sqlstate else "")
+    logger.error("Failed to %s: %s", action, summary)
     return HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Database error")
 
 

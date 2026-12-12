@@ -1,9 +1,12 @@
-"""Unit tests for the pure filename, type and header helpers of the attachment service."""
+"""Unit tests for the pure filename, type, header and error-logging helpers of the attachment service."""
+
+import logging
 
 import pytest
 from fastapi import HTTPException
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 
-from app.services.attachment_service import clean_filename, content_disposition, content_type_for
+from app.services.attachment_service import _database_error, clean_filename, content_disposition, content_type_for
 
 
 @pytest.mark.parametrize(
@@ -87,3 +90,34 @@ def test_disallowed_types(filename: str):
 )
 def test_content_disposition(filename: str, header: str):
     assert content_disposition(filename) == header
+
+
+class _FakeDriverError(Exception):
+    sqlstate = "23514"
+
+
+def test_database_error_logs_no_statement_or_bound_values(caplog: pytest.LogCaptureFixture):
+    """A failed INSERT carries the filename and file bytes as parameters; neither may reach the log."""
+    error = DBAPIError(
+        "INSERT INTO note_attachments (filename, data) VALUES ($1, $2)",
+        ("private-report.pdf", b"private-file-bytes"),
+        _FakeDriverError("new row violates check constraint: Failing row contains (private-report.pdf)"),
+    )
+
+    with caplog.at_level(logging.ERROR, logger="app.services.attachment_service"):
+        exc = _database_error("store attachment on note note-1", error)
+
+    assert (exc.status_code, exc.detail) == (500, "Database error")
+    assert "Failed to store attachment on note note-1: DBAPIError (SQLSTATE 23514)" in caplog.text
+    assert "private-report.pdf" not in caplog.text
+    assert "private-file-bytes" not in caplog.text
+    assert "INSERT INTO" not in caplog.text
+
+
+def test_database_error_without_a_driver_error_logs_the_type_only(caplog: pytest.LogCaptureFixture):
+    with caplog.at_level(logging.ERROR, logger="app.services.attachment_service"):
+        _database_error("delete attachment 7", SQLAlchemyError("connection details"))
+
+    assert "Failed to delete attachment 7: SQLAlchemyError" in caplog.text
+    assert "connection details" not in caplog.text
+    assert "SQLSTATE" not in caplog.text

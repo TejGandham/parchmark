@@ -148,6 +148,9 @@ function handleFiles(event: Event) {
 <style scoped>
 .note-attachments {
   display: grid;
+  /* minmax(0, …) lets the column shrink below a long filename so the name
+     truncates with an ellipsis instead of widening the panel. */
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
   margin-top: 28px;
   padding-top: 16px;
@@ -198,6 +201,7 @@ function handleFiles(event: Event) {
 
 .note-attachments__list {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 2px;
   margin: 0;
   padding: 0;

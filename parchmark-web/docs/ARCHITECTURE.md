@@ -277,6 +277,7 @@ Attachments are untrusted bytes stored in PostgreSQL (`note_attachments.data`), 
 - **Size enforcement.** The service reads the upload in chunks and returns 413 once the total passes the cap, but Starlette has already received and spooled the whole multipart body by then, so the cap bounds what is stored, not what is received. `ui/nginx.http.conf` bounds the request body at `client_max_body_size 12m` on `/api/`; a body above that gets nginx's own HTML 413, not the `{detail, status_code, path}` shape.
 - **Ownership:** the note gate gives another user's note the same 404 as a missing one; an attachment id under the wrong note is a 404 `Attachment not found`.
 - **Downloads need the bearer header** (tokens are in localStorage, no cookies), so the UI fetches the bytes through `requestRaw` and saves the Blob under the listed filename; a plain link cannot download.
+- **Logs:** a database failure in `attachment_service` logs only the exception type and SQLSTATE. The exception text is left out because a failed INSERT carries the bound filename and file bytes, and a constraint violation can echo the failing row.
 - **Not covered:** attachments are absent from the notes export ZIP, from the MCP server's tools and from the note-events stream (no NOTIFY trigger on `note_attachments`), so another open session sees a new file only after it reloads the note's list.
 
 ### Artifact Content Isolation
