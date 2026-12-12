@@ -44,6 +44,9 @@ logger = logging.getLogger(__name__)
 
 MAX_FILENAME_LENGTH = 255
 BYTES_PER_MB = 1024 * 1024
+# The largest id the integer primary key holds. A larger number in a URL names no row,
+# and the database driver refuses to send it.
+MAX_ID = 2**31 - 1
 
 ALLOWED_TYPES: dict[str, str] = {
     "pdf": "application/pdf",
@@ -204,6 +207,8 @@ async def download_attachment(
 ) -> StreamingResponse:
     """Return the attachment as a streamed download that browsers never render inline."""
     await get_owned_note_or_404(db, current_user, note_id)
+    if attachment_id > MAX_ID:
+        raise _attachment_not_found()
     result = await db.execute(
         select(*_METADATA_COLUMNS).filter(
             NoteAttachment.id == attachment_id, NoteAttachment.note_id == note_id, IS_COMPLETE
@@ -232,6 +237,8 @@ async def download_attachment(
 async def delete_attachment(db: AsyncSession, current_user: User, note_id: str, attachment_id: int) -> DeleteResponse:
     """Delete one attachment of the user's note."""
     await get_owned_note_or_404(db, current_user, note_id)
+    if attachment_id > MAX_ID:
+        raise _attachment_not_found()
     try:
         deleted_id = await db.scalar(
             delete(NoteAttachment)

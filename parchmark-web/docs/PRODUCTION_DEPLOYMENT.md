@@ -72,7 +72,7 @@ Note attachments upload through `/api/notes/<id>/attachments/uploads` as resumab
 
 A proxy's time limit on one request applies to each upload request. Traefik reads a whole request for at most 60 seconds by default (`readTimeout`), so it cuts off a 16 MiB request from a client slower than about 2.2 Mbit/s and answers 504. The bytes that arrived are stored, and the UI asks for the offset and continues from there.
 
-Memory does not grow with file size: the backend and PostgreSQL each ran with a 256 MB limit while storing and serving files of up to 1 GB. Attachment bytes are stored in PostgreSQL, so they count toward database size and backups. An upload that is never finished is removed once it is 24 hours old, when the next upload starts.
+Memory does not grow with file size: the backend and PostgreSQL each ran with a 256 MB limit while storing and serving files of up to 1 GB. Attachment bytes are stored in PostgreSQL, so they count toward database size and backups. An upload that is never finished expires when it is 24 hours old, and the backend removes it within 15 minutes after that.
 
 Deleting stored bytes is the slow operation: with those limits 50 MB took 1 to 3 seconds, 500 MB took 17 seconds and 1 GB took 53 seconds. A note's files are deleted in the request that deletes the note, so a note that holds 1 GB takes about a minute to delete. If a proxy gives up first (nginx waits 60 seconds by default, Cloudflare 125), the deletion still completes.
 

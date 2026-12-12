@@ -5,10 +5,12 @@ The routes speak tus 1.0 (core protocol plus the creation, expiration and
 termination extensions). Covers creation and its checks, the offset report,
 appending in one request and in parts, storage in bounded chunk rows, an upload
 cut off mid-request, two requests racing for the same offset, expiry of
-unfinished uploads, termination, the method override header, authentication
+unfinished uploads and the sweep that removes them, termination, the method override header, authentication
 and cross-user isolation.
 """
 
+import asyncio
+import logging
 from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
@@ -17,7 +19,7 @@ import anyio
 import pytest
 from fastapi import HTTPException, status
 from fastapi.testclient import TestClient
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.requests import ClientDisconnect
@@ -71,13 +73,22 @@ def _received(engine: Engine, upload_id: int) -> int:
         ).scalar_one()
 
 
-def _age(engine: Engine, url: str, hours: int) -> None:
+def _age_upload(engine: Engine, upload_id: int, hours: int) -> None:
     """Move the upload's start time ``hours`` into the past."""
     with engine.begin() as conn:
         conn.execute(
             text("UPDATE note_attachments SET created_at = now() - make_interval(hours => :hours) WHERE id = :id"),
-            {"hours": hours, "id": tus.upload_id_of(url)},
+            {"hours": hours, "id": upload_id},
         )
+
+
+def _age(engine: Engine, url: str, hours: int) -> None:
+    _age_upload(engine, tus.upload_id_of(url), hours)
+
+
+def _filenames(engine: Engine) -> list[str]:
+    with engine.connect() as conn:
+        return list(conn.execute(text("SELECT filename FROM note_attachments ORDER BY id")).scalars())
 
 
 @pytest.fixture
@@ -137,6 +148,7 @@ class TestCreation:
             ({"Upload-Length": "ten"}, "Upload-Length must be a whole number"),
             ({"Upload-Length": "-5"}, "Upload-Length must be a whole number"),
             ({"Upload-Length": "1.5"}, "Upload-Length must be a whole number"),
+            ({"Upload-Length": "9" * 5000}, "Upload-Length must be a whole number"),
             ({"Upload-Defer-Length": "1"}, "Upload-Defer-Length is not supported"),
             ({"Upload-Length": "0"}, "File is empty"),
         ],
@@ -218,9 +230,10 @@ class TestCreation:
         assert response.json()["detail"] == "A note can have at most 2 attachments"
         assert _row_count(test_db_engine) == 2
 
-    def test_creation_removes_expired_unfinished_uploads_and_keeps_finished_files(
+    def test_an_expired_upload_does_not_count_towards_the_limit_and_creation_does_not_remove_it(
         self, client: TestClient, auth_headers, sample_note, test_db_engine, monkeypatch
     ):
+        """Removing an upload takes time in proportion to its bytes, so no request waits for it."""
         monkeypatch.setattr(attachment_settings, "MAX_FILES_PER_NOTE", 2)
         finished = _created(client, auth_headers, "old-but-finished.txt")
         assert tus.patch(client, auth_headers, finished, 0, DATA).status_code == status.HTTP_204_NO_CONTENT
@@ -229,13 +242,13 @@ class TestCreation:
         _age(test_db_engine, finished, hours=25)
         _age(test_db_engine, abandoned, hours=25)
 
-        response = tus.create(client, auth_headers, NOTE_ID, "new.txt", 5)
+        second = tus.create(client, auth_headers, NOTE_ID, "new.txt", 5)
+        third = tus.create(client, auth_headers, NOTE_ID, "one-too-many.txt", 5)
 
-        assert response.status_code == status.HTTP_201_CREATED
-        assert _chunk_lengths(test_db_engine, tus.upload_id_of(abandoned)) == []
-        with test_db_engine.connect() as conn:
-            names = conn.execute(text("SELECT filename FROM note_attachments ORDER BY id")).scalars().all()
-        assert names == ["old-but-finished.txt", "new.txt"]
+        assert second.status_code == status.HTTP_201_CREATED
+        assert third.status_code == status.HTTP_409_CONFLICT
+        assert _chunk_lengths(test_db_engine, tus.upload_id_of(abandoned)) == [100]
+        assert _filenames(test_db_engine) == ["old-but-finished.txt", "abandoned.txt", "new.txt"]
 
     def test_an_upload_younger_than_the_lifetime_is_kept(
         self, client: TestClient, auth_headers, sample_note, test_db_engine
@@ -297,6 +310,16 @@ class TestOffsetReport:
         assert response.status_code == status.HTTP_404_NOT_FOUND
         assert "upload-offset" not in response.headers
         assert response.headers["tus-resumable"] == "1.0.0"
+
+    def test_an_id_larger_than_any_upload_can_have_is_404(self, client: TestClient, auth_headers, sample_note):
+        url = tus.uploads_url(NOTE_ID, 2**31)
+
+        head = client.head(url, headers={**auth_headers, **tus.TUS})
+        patch = tus.patch(client, auth_headers, url, 0, DATA)
+        delete = client.delete(url, headers={**auth_headers, **tus.TUS})
+
+        assert head.status_code == patch.status_code == delete.status_code == status.HTTP_404_NOT_FOUND
+        assert patch.json()["detail"] == delete.json()["detail"] == "Upload not found"
 
     def test_an_expired_upload_is_404(self, client: TestClient, auth_headers, sample_note, test_db_engine):
         url = _created(client, auth_headers)
@@ -366,7 +389,7 @@ class TestAppend:
         assert _offset(client, auth_headers, url) == 100
         assert _chunk_lengths(test_db_engine, tus.upload_id_of(url)) == [100]
 
-    @pytest.mark.parametrize("offset", [None, "abc", "-1"])
+    @pytest.mark.parametrize("offset", [None, "abc", "-1", "9" * 5000])
     def test_a_missing_or_unusable_offset_is_400(
         self, client: TestClient, auth_headers, sample_note, offset: str | None
     ):
@@ -510,6 +533,154 @@ class TestInterruptedAndRacingRequests:
         assert _chunk_lengths(test_db_engine, created.id) == [600]
         assert _received(test_db_engine, created.id) == 600
 
+    async def test_a_request_whose_upload_is_deleted_while_it_sends_is_409_and_leaves_no_bytes(
+        self,
+        test_db_session: AsyncSession,
+        test_async_db_session: Callable[[], AsyncSession],
+        sample_user: User,
+        sample_note: Note,
+        test_db_engine,
+    ):
+        from app.services import attachment_upload_service as uploads
+
+        created = await uploads.create_upload(
+            test_db_session, sample_user, NOTE_ID, str(len(DATA)), None, tus.filename_metadata("report.pdf")
+        )
+
+        async def body_sent_while_the_upload_is_deleted() -> AsyncIterator[bytes]:
+            async with test_async_db_session() as other_session:
+                await uploads.terminate_upload(other_session, sample_user, NOTE_ID, created.id)
+            yield DATA[:600]
+
+        with pytest.raises(HTTPException) as raised:
+            await uploads.append_to_upload(
+                test_db_session, sample_user, NOTE_ID, created.id, 0, body_sent_while_the_upload_is_deleted()
+            )
+
+        assert raised.value.status_code == status.HTTP_409_CONFLICT
+        assert _row_count(test_db_engine) == 0
+        assert _row_count(test_db_engine, "note_attachment_chunks") == 0
+
+    async def test_no_transaction_is_open_while_the_body_of_an_accepted_request_arrives(
+        self, test_db_session: AsyncSession, sample_user: User, sample_note: Note, small_chunks: int
+    ):
+        """The client sets the pace of the body, so an open transaction would keep a pool connection waiting."""
+        from app.services import attachment_upload_service as uploads
+
+        created = await uploads.create_upload(
+            test_db_session, sample_user, NOTE_ID, str(len(DATA)), None, tus.filename_metadata("report.pdf")
+        )
+        in_transaction_as_each_piece_is_taken: list[bool] = []
+
+        async def body() -> AsyncIterator[bytes]:
+            for piece in (DATA[:800], DATA[800:1500], DATA[1500:]):
+                in_transaction_as_each_piece_is_taken.append(test_db_session.in_transaction())
+                yield piece
+
+        stored = await uploads.append_to_upload(test_db_session, sample_user, NOTE_ID, created.id, 0, body())
+
+        assert stored.offset == len(DATA)
+        assert in_transaction_as_each_piece_is_taken == [False, False, False]
+
+
+class TestExpiredUploadRemoval:
+    """Expired uploads are removed by a sweep that runs beside the requests, not inside one."""
+
+    @staticmethod
+    async def _started(db: AsyncSession, user: User, note_id: str, filename: str, data: bytes) -> int:
+        """Start an upload of len(DATA) bytes, store ``data`` for it, and return its id."""
+        from app.services import attachment_upload_service as uploads
+
+        created = await uploads.create_upload(db, user, note_id, str(len(DATA)), None, tus.filename_metadata(filename))
+        await uploads.append_to_upload(db, user, note_id, created.id, 0, _pieces(data))
+        return created.id
+
+    async def test_expired_uploads_of_every_note_and_user_are_removed_with_their_bytes(
+        self,
+        test_db_session: AsyncSession,
+        sample_user: User,
+        sample_note: Note,
+        other_user_headers,
+        test_db_engine,
+        test_async_db_engine,
+    ):
+        from app.services import attachment_upload_service as uploads
+
+        other_user = await test_db_session.scalar(select(User).filter(User.username == "otheruser"))
+        mine = await self._started(test_db_session, sample_user, NOTE_ID, "mine.txt", DATA[:100])
+        theirs = await self._started(test_db_session, other_user, "other-note-1", "theirs.txt", DATA[:200])
+        finished = await self._started(test_db_session, sample_user, NOTE_ID, "finished.txt", DATA)
+        young = await self._started(test_db_session, sample_user, NOTE_ID, "young.txt", DATA[:300])
+        for upload_id in (mine, theirs, finished):
+            _age_upload(test_db_engine, upload_id, hours=25)
+        _age_upload(test_db_engine, young, hours=23)
+
+        removed = await uploads.remove_expired_uploads(async_sessionmaker(test_async_db_engine, expire_on_commit=False))
+
+        assert removed == 2
+        assert _filenames(test_db_engine) == ["finished.txt", "young.txt"]
+        assert _chunk_lengths(test_db_engine, mine) == _chunk_lengths(test_db_engine, theirs) == []
+        assert _chunk_lengths(test_db_engine, finished) == [len(DATA)]
+        assert _chunk_lengths(test_db_engine, young) == [300]
+
+    async def test_an_upload_that_another_worker_is_removing_is_skipped_without_waiting(
+        self, test_db_session: AsyncSession, sample_user: User, sample_note: Note, test_db_engine, test_async_db_engine
+    ):
+        from app.services import attachment_upload_service as uploads
+
+        held = await self._started(test_db_session, sample_user, NOTE_ID, "held.txt", DATA[:100])
+        free = await self._started(test_db_session, sample_user, NOTE_ID, "free.txt", DATA[:100])
+        _age_upload(test_db_engine, held, hours=25)
+        _age_upload(test_db_engine, free, hours=25)
+
+        with test_db_engine.begin() as another_worker:
+            another_worker.execute(text("SELECT id FROM note_attachments WHERE id = :id FOR UPDATE"), {"id": held})
+            removed = await asyncio.wait_for(
+                uploads.remove_expired_uploads(async_sessionmaker(test_async_db_engine, expire_on_commit=False)),
+                timeout=10,
+            )
+
+        assert removed == 1
+        assert _filenames(test_db_engine) == ["held.txt"]
+
+    async def test_the_sweep_keeps_removing_what_expires_and_survives_a_round_that_fails(
+        self,
+        test_db_session: AsyncSession,
+        sample_user: User,
+        sample_note: Note,
+        test_db_engine,
+        test_async_db_engine,
+        caplog: pytest.LogCaptureFixture,
+    ):
+        from app.services import attachment_upload_service as uploads
+
+        session_factory = async_sessionmaker(test_async_db_engine, expire_on_commit=False)
+        rounds = 0
+
+        def a_factory_that_fails_once() -> AsyncSession:
+            nonlocal rounds
+            rounds += 1
+            if rounds == 1:
+                raise RuntimeError("the database is away")
+            return session_factory()
+
+        abandoned = await self._started(test_db_session, sample_user, NOTE_ID, "abandoned.txt", DATA[:100])
+        _age_upload(test_db_engine, abandoned, hours=25)
+
+        with caplog.at_level(logging.INFO, logger="app.services.attachment_upload_service"):
+            sweep = asyncio.create_task(uploads.sweep_expired_uploads(a_factory_that_fails_once, every_seconds=0.01))
+            try:
+                async with asyncio.timeout(10):
+                    while "Removed 1 expired uploads" not in caplog.text:
+                        await asyncio.sleep(0.01)
+            finally:
+                sweep.cancel()
+                await asyncio.gather(sweep, return_exceptions=True)
+
+        assert rounds >= 2
+        assert "Could not remove expired uploads" in caplog.text
+        assert _row_count(test_db_engine) == 0
+
 
 def _patch_in_pieces(
     client: TestClient,
@@ -520,13 +691,15 @@ def _patch_in_pieces(
     declare_length: bool = True,
     as_piece_is_taken: Callable[[int], None] | None = None,
     stops_after: int | None = None,
+    drops_after: int | None = None,
 ) -> tuple[int, int]:
     """Send a PATCH into the ASGI app with its body in separate messages, as a server delivers it.
 
     Returns the response status and how many body messages the app had taken
     when it started to answer. The HTTP test client cannot show the second
     number: it hands the app the whole body at once. With ``stops_after`` the
-    client sends that many pieces and then nothing more.
+    client sends that many pieces and then nothing more; with ``drops_after``
+    its connection breaks after that many pieces.
     """
     request_headers = {"host": "testserver", **tus.TUS, **headers}
     if declare_length:
@@ -552,6 +725,8 @@ def _patch_in_pieces(
 
         async def receive() -> dict[str, object]:
             index = result["taken"]
+            if index == drops_after:
+                return {"type": "http.disconnect"}
             if index == len(pieces) or index == stops_after:
                 # The body has ended: like a server, say nothing more until the answer is out.
                 await answered.wait()
@@ -573,6 +748,21 @@ def _patch_in_pieces(
     assert client.portal is not None
     client.portal.call(run)
     return result["status"], result["taken_when_answered"]
+
+
+class TestDroppedConnection:
+    def test_the_bytes_sent_before_the_connection_dropped_are_stored_and_the_upload_continues(
+        self, client: TestClient, auth_headers, sample_note, small_chunks: int
+    ):
+        url = _created(client, auth_headers)
+        headers = {**auth_headers, "Content-Type": tus.PATCH_TYPE, "Upload-Offset": "0"}
+
+        _patch_in_pieces(client, url, headers, [DATA[:1000], DATA[1000:1500], DATA[1500:]], drops_after=2)
+
+        assert _offset(client, auth_headers, url) == 1500
+        assert tus.patch(client, auth_headers, url, 1500, DATA[1500:]).status_code == status.HTTP_204_NO_CONTENT
+        download = client.get(_attachments_url(attachment_id=tus.upload_id_of(url)), headers=auth_headers)
+        assert download.content == DATA
 
 
 class TestRefusedRequestBody:
@@ -835,6 +1025,18 @@ class TestAuthAndIsolation:
 
         assert response.status_code == status.HTTP_401_UNAUTHORIZED
         assert response.headers["tus-resumable"] == "1.0.0"
+
+    def test_a_refused_upload_request_leaves_the_protocol_header_off_the_other_routes(
+        self, client: TestClient, sample_note
+    ):
+        bad_token = {"Authorization": "Bearer not-a-token"}
+
+        refused = client.head(tus.uploads_url(NOTE_ID, 1), headers={**bad_token, **tus.TUS})
+        elsewhere = client.get("/api/notes/", headers=bad_token)
+
+        assert refused.status_code == elsewhere.status_code == status.HTTP_401_UNAUTHORIZED
+        assert refused.headers["tus-resumable"] == "1.0.0"
+        assert "tus-resumable" not in elsewhere.headers
 
     def test_another_user_gets_note_not_found_on_every_upload_route(
         self, client: TestClient, auth_headers, sample_note, other_user_headers, test_db_engine

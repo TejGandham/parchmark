@@ -130,8 +130,13 @@ class TusRoute(APIRoute):
                     )
                 response = await handler(request)
             except HTTPException as error:
-                error.headers = {**(error.headers or {}), "Tus-Resumable": TUS_VERSION}
-                raise
+                # A new exception, not a new header on this one: the error for a bad token is one
+                # object shared by every route of the application.
+                raise HTTPException(
+                    status_code=error.status_code,
+                    detail=error.detail,
+                    headers={**(error.headers or {}), "Tus-Resumable": TUS_VERSION},
+                ) from error
             response.headers["Tus-Resumable"] = TUS_VERSION
             return response
 
