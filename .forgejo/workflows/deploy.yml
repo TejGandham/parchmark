@@ -4,6 +4,10 @@ on:
   push:
     branches:
       - main
+    # A push that changes only Markdown files builds nothing and restarts nothing:
+    # no image contains one. test.yml has no path filter, so the tests still run.
+    paths-ignore:
+      - '**.md'
 
 env:
   REGISTRY: forgejo.default.svc.cluster.local:3000

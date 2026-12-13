@@ -17,12 +17,12 @@ The k3s manifests (Deployments, ingress, secrets) live **outside this repo** —
 
 ## How a Deploy Happens
 
-Every push to `main` on Forgejo triggers two workflows (`.forgejo/workflows/` at the repository root):
+A push to `main` on Forgejo triggers two workflows (`.forgejo/workflows/` at the repository root):
 
 1. `test.yml` — full UI + backend quality gates.
-2. `deploy.yml` — builds the backend (`backend/Dockerfile.prod`) and frontend (`ui/Dockerfile`) images with `GIT_SHA`/`BUILD_DATE` build args, pushes both tags to the Forgejo registry, then runs `kubectl rollout restart` on both Deployments and waits for rollout status. The final CI step curls `http://localhost:8000/health` inside the backend pod.
+2. `deploy.yml` — builds the backend (`backend/Dockerfile.prod`) and frontend (`ui/Dockerfile`) images with `GIT_SHA`/`BUILD_DATE` build args, pushes both tags to the Forgejo registry, then runs `kubectl rollout restart` on both Deployments and waits for rollout status. The final CI step curls `http://localhost:8000/health` inside the backend pod. A push that changes only Markdown files skips this workflow (`paths-ignore: '**.md'`): no image contains one.
 
-There is no manual deploy step: merging to `main` is the deploy.
+There is no manual deploy step: merging to `main` is the deploy, except for a merge that changes only Markdown files.
 
 ## Verifying a Deploy
 
@@ -32,7 +32,7 @@ make deploy-verify          # curls prod /api/health + frontend /
 
 Two health endpoints exist, on purpose:
 
-- `GET /api/health` — public; checks DB connectivity and returns version info (`gitSha` shows the live commit — use it to confirm which build is serving).
+- `GET /api/health` — public; checks DB connectivity and returns version info (`gitSha` shows the live commit — use it to confirm which build is serving; after a Markdown-only merge it is the last deployed commit, not the head of `main`).
 - `GET /health` — liveness only (no DB); used by CI's in-pod verify step.
 
 ## Migrations
