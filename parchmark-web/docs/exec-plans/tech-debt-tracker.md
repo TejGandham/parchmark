@@ -79,8 +79,8 @@ Known shortcuts, deferred improvements, and open questions.
 - [ ] **Each deploy takes the API away for 15 seconds or more.** The
       backend Deployment is `Recreate` with one replica (out-of-repo
       manifest), so `/api/` answers 5xx from the stop of the old pod
-      until the new one is ready: 15 to 18 seconds in four measured
-      deploys, 43 in a fifth. An upload in progress waits, shows
+      until the new one is ready: 15 to 18 seconds in five measured
+      restarts. An upload in progress waits, shows
       "Upload interrupted. Trying again…" and continues; the retries
       last 119 seconds. A rolling update would close the gap, but the
       migrations would then run while the old code still serves. Act
