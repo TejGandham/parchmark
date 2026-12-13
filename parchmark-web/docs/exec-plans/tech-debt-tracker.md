@@ -25,9 +25,20 @@ Known shortcuts, deferred improvements, and open questions.
       - Does note deletion need a confirmation step?
 
       Out of scope unless product scope changes: server-generated
-      single-note export, server-side note search/tag query params, bulk
-      tag management (colors, ordering, cross-note admin, saved views),
-      and Mermaid runtime rendering.
+      single-note export, server-side note search/tag query params, and
+      bulk tag management (colors, ordering, cross-note admin, saved
+      views).
+
+- [ ] **Open product decisions for note attachments.**
+
+      - Do upload resume records stay in the browser after sign-out? They
+        hold the file name, size and note id in localStorage, and they
+        are what lets an upload continue after the next sign-in. On a
+        shared browser the next person can read them.
+      - Does the per-note attachment limit count unfinished uploads? It
+        does today, for up to 24 hours, and the user cannot see them. The
+        UI counts stored files only, so the server can refuse a file the
+        UI allowed.
 
 ## During Implementation
 
@@ -39,6 +50,54 @@ Known shortcuts, deferred improvements, and open questions.
       out of `routers/auth.py` into `services/auth_service.py`. Their
       coverage hasn't been re-checked since — needs Docker, since the
       exercising tests are integration-level.
+
+### Note attachments
+
+- [ ] **Deleting attachment bytes runs inside the request.** Deleting a
+      file or a note deletes its chunk rows in the same request: about
+      53 seconds for 1 GB, so about a minute for a note at the default
+      limits (20 files of 50 MB). A proxy that gives up first shows an
+      error while the deletion still completes. Move the deletion to a
+      background task on the first report of a delete that shows an
+      error, or before the file limit is raised.
+- [ ] **No per-account storage cap.** The limits are per file and per
+      note. Nothing bounds what one account stores, and the bytes live in
+      PostgreSQL. Add a cap before the app has users who are not trusted
+      with the database volume.
+- [ ] **Expired uploads are first removed 15 minutes after a backend
+      start.** `sweep_expired_uploads` sleeps before its first round, so
+      a backend that restarts more often than every 15 minutes removes
+      nothing. Run a round at startup if expired uploads are seen to
+      stay.
+- [ ] **A slow client gets a 504 on every upload request behind
+      Traefik.** Traefik reads one request for at most 60 seconds, which
+      a 16 MiB request from a client slower than about 2.2 Mbit/s
+      exceeds. No bytes are lost and the upload continues from the stored
+      offset. A smaller `UPLOAD_CHUNK_BYTES` or a longer Traefik
+      `readTimeout` avoids the 504; act on the first report of an upload
+      that crawls.
+- [ ] **The upload failure flows ran in Chromium only.** Network loss,
+      reload, note switch, sign-out, token expiry and a backend restart
+      during an upload were each run in Chromium. None was run in
+      Firefox.
+- [ ] **Small defects left open in the attachment code.**
+
+      - 405, 422 and 500 answers on the upload routes carry no
+        `Tus-Resumable` header. The client does not check it.
+      - A request that declares no length can get a 413 although its
+        upload completed. Browsers always declare the length.
+      - The UI refuses a file named `.pdf` and a name that ends in a
+        space; the server accepts both.
+      - The panel shows no "2 of 5" for a batch and does not announce
+        completion to a screen reader.
+      - A message held for a hidden note is replaced by the list-load
+        error when that note's list fails to load on return.
+      - A slow first list load can overwrite a newer one, which hides a
+        just-stored file until the next reload.
+      - `heldMessages` keeps one short message until sign-out for a note
+        that is never opened again.
+      - A file that cannot be read from disk reports "could not reach the
+        server".
 
 ### Cross-cutting
 
