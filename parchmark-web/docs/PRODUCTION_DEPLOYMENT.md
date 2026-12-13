@@ -78,7 +78,7 @@ Deleting stored bytes is the slow operation: with those limits 50 MB took 1 to 3
 
 ## Artifact Content Origin
 
-Published artifacts are untrusted HTML, SVG and Markdown. They are served by the backend's public `GET /a/{slug}` route, and that route must be reachable **only from its own host**, never from `notes.engen.tech` (whose Nginx forwards only `/api/`, so `/a/` there falls through to the SPA).
+Published artifacts are untrusted HTML, SVG and Markdown. They are served by the backend's public `GET /a/{slug}` route, and that route must be reachable **only from its own host**, never from `notes.engen.tech` (whose ingress routes only `/api/` to the backend, so `/a/` there falls through to the SPA).
 
 The content origin needs one ingress rule in the out-of-repo k3s manifests, with TLS:
 
