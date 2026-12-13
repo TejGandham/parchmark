@@ -509,6 +509,42 @@ class TestInterruptedAndRacingRequests:
             ).scalar_one()
         assert bytes(stored) == DATA
 
+    async def test_a_request_cancelled_by_the_server_leaves_the_offset_and_the_stored_bytes_in_step(
+        self, test_db_session: AsyncSession, sample_user: User, sample_note: Note, test_db_engine, small_chunks: int
+    ):
+        """At shutdown the server cancels a request that is still receiving its body."""
+        from app.services import attachment_upload_service as uploads
+
+        created = await uploads.create_upload(
+            test_db_session, sample_user, NOTE_ID, str(len(DATA)), None, tus.filename_metadata("report.pdf")
+        )
+
+        with pytest.raises(asyncio.CancelledError):
+            await uploads.append_to_upload(
+                test_db_session,
+                sample_user,
+                NOTE_ID,
+                created.id,
+                0,
+                _pieces(DATA[:800], DATA[800:1500], then=asyncio.CancelledError()),
+            )
+
+        # The 500 bytes that had not filled a chunk are dropped; the client sends them again.
+        after = await uploads.upload_state(test_db_session, sample_user, NOTE_ID, created.id)
+        assert after.offset == sum(_chunk_lengths(test_db_engine, created.id)) == 1000
+        resumed = await uploads.append_to_upload(
+            test_db_session, sample_user, NOTE_ID, created.id, after.offset, _pieces(DATA[after.offset :])
+        )
+        assert resumed.offset == resumed.length == len(DATA)
+        with test_db_engine.connect() as conn:
+            stored = conn.execute(
+                text(
+                    "SELECT string_agg(data, ''::bytea ORDER BY seq) FROM note_attachment_chunks WHERE attachment_id = :id"
+                ),
+                {"id": created.id},
+            ).scalar_one()
+        assert bytes(stored) == DATA
+
     async def test_of_two_requests_racing_for_one_offset_the_later_one_is_409(
         self,
         test_db_session: AsyncSession,

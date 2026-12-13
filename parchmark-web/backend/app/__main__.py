@@ -8,6 +8,14 @@ from dotenv import load_dotenv
 # Load environment variables
 load_dotenv()
 
+# Longest wait, in seconds, for open connections to end after a stop signal. uvicorn tells the
+# application to shut down only after its connections have ended, and a live-update stream
+# (GET /api/notes/events) ends only when the application shuts down. Without a limit, one open
+# stream holds the server until its supervisor kills it: 30 seconds after the signal under
+# Kubernetes, and the API is away for that long on every deploy. After the limit uvicorn cancels
+# what is still running, and the application shuts down in the normal way.
+GRACEFUL_SHUTDOWN_SECONDS = 5
+
 
 def main():
     """Run the FastAPI application with uvicorn."""
@@ -37,6 +45,7 @@ def main():
             reload=reload,
             log_level=log_level,
             access_log=True,
+            timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_SECONDS,
         )
     except KeyboardInterrupt:
         print("\n🛑 Server stopped by user")

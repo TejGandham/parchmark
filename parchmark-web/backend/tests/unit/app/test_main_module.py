@@ -42,8 +42,18 @@ def test_main_uses_environment_configuration(monkeypatch):
         reload=True,
         log_level="warning",
         access_log=True,
+        timeout_graceful_shutdown=app_main.GRACEFUL_SHUTDOWN_SECONDS,
     )
     assert any("ParchMark Backend Server" in message for message in messages)
+
+
+def test_the_wait_for_open_connections_ends_before_a_supervisor_kills_the_process():
+    """An open live-update stream never ends by itself, so the wait at shutdown needs a limit.
+
+    Kubernetes kills a pod 30 seconds after the stop signal by default. The limit must leave
+    most of that time, because the outage of a deploy lasts as long as the old pod takes to stop.
+    """
+    assert 0 < app_main.GRACEFUL_SHUTDOWN_SECONDS <= 10
 
 
 def test_main_handles_keyboard_interrupt(monkeypatch):
