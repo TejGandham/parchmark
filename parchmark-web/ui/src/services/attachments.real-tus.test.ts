@@ -332,8 +332,16 @@ describe("uploadAttachment with the real tus-js-client", () => {
         : { status: 401 };
     };
 
-    await settle(uploadAttachment("n1", pdf("abcd")));
+    const reports: boolean[] = [];
 
+    await settle(
+      uploadAttachment("n1", pdf("abcd"), undefined, undefined, (retrying) =>
+        reports.push(retrying),
+      ),
+    );
+
+    // A request repeated after a renewed sign-in is not an interruption.
+    expect(reports).toEqual([]);
     expect(refreshCalls).toBe(1);
     expect(methods()).toEqual(["POST", "PATCH", "HEAD", "PATCH"]);
     expect(sent[1].headers.Authorization).toBe("Bearer first-token");
@@ -481,31 +489,56 @@ describe("uploadAttachment with the real tus-js-client", () => {
     expect(resumeRecords()).toEqual({});
   });
 
-  it("reports the retry once when failed requests are tried again, and its end once the upload moves forward", async () => {
-    let patches = 0;
+  it("reports the retry over as soon as the retried offset request is answered, before the PATCH after it", async () => {
+    const file = pdf("abcd");
+    await interruptedUpload(file);
+    let heads = 0;
     server = (request) => {
-      if (request.method === "POST") return created();
-      if (request.method === "HEAD") return offset(0, 4);
-      patches += 1;
-      return patches <= 2 ? "network-error" : accepted(4);
+      if (request.method !== "HEAD") return "no-answer-yet";
+      heads += 1;
+      return heads === 1 ? { status: 503 } : offset(2, 4);
     };
+    const controller = new AbortController();
     const reports: boolean[] = [];
 
     const upload = uploadAttachment(
       "n1",
-      pdf("abcd"),
+      file,
       undefined,
-      undefined,
+      controller.signal,
       (retrying) => reports.push(retrying),
     );
-    await until(() => sent.length >= 2);
-    await until(() => reports.length > 0);
-    expect(reports).toEqual([true]);
+    upload.catch(() => undefined);
+    await until(() => methods().includes("PATCH"));
 
-    await settle(upload);
-
-    expect(patches).toBe(3);
+    expect(methods()).toEqual(["HEAD", "HEAD", "PATCH"]);
     expect(reports).toEqual([true, false]);
+    controller.abort(new DOMException("Done", "AbortError"));
+  });
+
+  it("reports the retry again when a PATCH fails after a good offset request, and its end at the next good answer", async () => {
+    const file = pdf("abcd");
+    await interruptedUpload(file);
+    let heads = 0;
+    let patches = 0;
+    server = (request) => {
+      if (request.method === "HEAD") {
+        heads += 1;
+        return heads === 1 ? { status: 503 } : offset(2, 4);
+      }
+      patches += 1;
+      return patches === 1 ? "network-error" : accepted(4);
+    };
+    const reports: boolean[] = [];
+
+    await settle(
+      uploadAttachment("n1", file, undefined, undefined, (retrying) =>
+        reports.push(retrying),
+      ),
+    );
+
+    expect(methods()).toEqual(["HEAD", "HEAD", "PATCH", "HEAD", "PATCH"]);
+    expect(reports).toEqual([true, false, true, false]);
   });
 
   it("reports the retry over when an abort stops the upload during a retry", async () => {

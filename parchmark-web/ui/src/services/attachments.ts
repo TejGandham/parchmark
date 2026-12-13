@@ -102,9 +102,10 @@ const UPLOAD_RETRY_DELAYS_MS = [
 export type UploadProgress = (sentBytes: number, totalBytes: number) => void;
 
 /**
- * Called with `true` when a request failed and will be tried again, and with
- * `false` when the upload moves forward again or ends. Called only when the
- * value changes.
+ * Called with `true` when the server or the network failed a request and it
+ * will be tried again, and with `false` as soon as the server answers a
+ * request with a 2xx again, or when the upload ends. A request repeated after
+ * a renewed sign-in is not reported. Called only when the value changes.
  */
 export type UploadRetrying = (retrying: boolean) => void;
 
@@ -318,6 +319,8 @@ export function uploadAttachment(
       async onAfterResponse(req, res) {
         const status = res.getStatus();
         const offsetRequest = req.getMethod() === "HEAD";
+        // The server answers normally again: the interruption is over.
+        if (status >= 200 && status < 300) reportRetrying(false);
         if (status !== 401) {
           refreshUsed = false;
           if (offsetRequest && !offsetAnswerForTus(status)) {
@@ -337,17 +340,15 @@ export function uploadAttachment(
         // tus asks only while tries are left and starts the next try at once
         // when the answer is true; it has no callback of its own for a retry.
         const retry = shouldRetry(error);
-        if (retry) reportRetrying(true);
+        // A 401 whose token refresh worked is repeated with the new token;
+        // nothing is failing, so it is not reported.
+        if (retry && refreshed.get(error.originalRequest) !== true) {
+          reportRetrying(true);
+        }
         return retry;
       },
       onProgress(sentBytes, totalBytes) {
         onProgress?.(sentBytes, totalBytes);
-      },
-      // The server accepted more bytes: the upload moves forward again. tus
-      // also reports progress before each try at an unchanged offset, so
-      // progress alone does not mean the failure is over.
-      onChunkComplete() {
-        reportRetrying(false);
       },
       onSuccess() {
         stopListening();

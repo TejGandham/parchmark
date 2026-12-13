@@ -383,6 +383,9 @@ describe("NoteAttachments edit mode", () => {
     const status = wrapper.get(".note-attachments__progress [role='status']");
     expect(status.attributes("aria-live")).toBe("polite");
     expect(status.text()).toBe("");
+    // Nothing inside, so the `:empty` rule that takes back the gap matches.
+    expect(status.element.textContent).toBe("");
+    expect(status.element.children).toHaveLength(0);
 
     reportRetrying(true);
     await flushPromises();
@@ -404,6 +407,11 @@ describe("NoteAttachments edit mode", () => {
     expect(
       wrapper.get(".note-attachments__progress [role='status']").text(),
     ).toBe("");
+    const cleared = wrapper.get(
+      ".note-attachments__progress [role='status']",
+    ).element;
+    expect(cleared.textContent).toBe("");
+    expect(cleared.children).toHaveLength(0);
     expect(wrapper.text()).not.toContain("Trying again");
 
     upload.resolve();
