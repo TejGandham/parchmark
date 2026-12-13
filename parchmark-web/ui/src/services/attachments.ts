@@ -90,13 +90,23 @@ const UPLOAD_CHUNK_BYTES = 16 * 1024 * 1024;
 
 /**
  * Waits between the tries of a request that failed, in milliseconds. The
- * count starts again each time the upload moves forward. The sum, about 40
- * seconds, is longer than a restart of the backend takes.
+ * count starts again each time the upload moves forward. The sum, 119
+ * seconds or about 2 minutes, is longer than a deploy takes (43 seconds
+ * measured).
  */
-const UPLOAD_RETRY_DELAYS_MS = [0, 1000, 3000, 5000, 10000, 20000];
+const UPLOAD_RETRY_DELAYS_MS = [
+  0, 1000, 3000, 5000, 10000, 20000, 20000, 30000, 30000,
+];
 
 /** Called with the bytes sent so far and the file's total size. */
 export type UploadProgress = (sentBytes: number, totalBytes: number) => void;
+
+/**
+ * Called with `true` when a request failed and will be tried again, and with
+ * `false` when the upload moves forward again or ends. Called only when the
+ * value changes.
+ */
+export type UploadRetrying = (retrying: boolean) => void;
 
 /** The upload this browser started last for the same file, if any. */
 function mostRecent(previous: PreviousUpload[]): PreviousUpload | null {
@@ -247,12 +257,16 @@ async function uploadFingerprint(
  *
  * When `signal` aborts, the upload stops, sends nothing more and keeps its
  * resume record, and the promise rejects with `signal.reason`.
+ *
+ * `onRetrying` reports when the upload is waiting on a failed request to be
+ * tried again; see {@link UploadRetrying}.
  */
 export function uploadAttachment(
   noteId: string,
   file: File,
   onProgress?: UploadProgress,
   signal?: AbortSignal,
+  onRetrying?: UploadRetrying,
 ): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     if (signal?.aborted) {
@@ -271,6 +285,13 @@ export function uploadAttachment(
     // tus asks for the fingerprint before each start, so before every retry;
     // the file is read and hashed once.
     let fingerprint: Promise<string> | null = null;
+
+    let retrying = false;
+    function reportRetrying(value: boolean): void {
+      if (retrying === value) return;
+      retrying = value;
+      onRetrying?.(value);
+    }
 
     const upload = new Upload(file, {
       endpoint,
@@ -313,39 +334,55 @@ export function uploadAttachment(
         if (offsetRequest) throw new OffsetRequestRefused(401);
       },
       onShouldRetry(error) {
-        if (signal?.aborted) return false;
-        const response = responseOf(error);
-        const status = response?.getStatus() ?? offsetRefusalOf(error)?.status;
-        // No answer at all: the network or the server is away for a moment.
-        if (status === undefined) return true;
-        if (status === 401)
-          return refreshed.get(error.originalRequest) === true;
-        // A refused offset request says nothing about the upload itself.
-        if (response === null || status >= 500) return true;
-        // A 409 from the creation POST means the note is full, not an offset
-        // conflict, so no 4xx from it is ever retried.
-        return (
-          (status === 409 || status === 423) &&
-          error.originalRequest.getMethod() !== "POST"
-        );
+        // tus asks only while tries are left and starts the next try at once
+        // when the answer is true; it has no callback of its own for a retry.
+        const retry = shouldRetry(error);
+        if (retry) reportRetrying(true);
+        return retry;
       },
       onProgress(sentBytes, totalBytes) {
         onProgress?.(sentBytes, totalBytes);
       },
+      // The server accepted more bytes: the upload moves forward again. tus
+      // also reports progress before each try at an unchanged offset, so
+      // progress alone does not mean the failure is over.
+      onChunkComplete() {
+        reportRetrying(false);
+      },
       onSuccess() {
         stopListening();
+        reportRetrying(false);
         resolve();
       },
       onError(error) {
         stopListening();
+        reportRetrying(false);
         reject(toUploadError(error));
       },
     });
+
+    function shouldRetry(error: DetailedError): boolean {
+      if (signal?.aborted) return false;
+      const response = responseOf(error);
+      const status = response?.getStatus() ?? offsetRefusalOf(error)?.status;
+      // No answer at all: the network or the server is away for a moment.
+      if (status === undefined) return true;
+      if (status === 401) return refreshed.get(error.originalRequest) === true;
+      // A refused offset request says nothing about the upload itself.
+      if (response === null || status >= 500) return true;
+      // A 409 from the creation POST means the note is full, not an offset
+      // conflict, so no 4xx from it is ever retried.
+      return (
+        (status === 409 || status === 423) &&
+        error.originalRequest.getMethod() !== "POST"
+      );
+    }
 
     // tus fires no callback after abort(), so the promise is settled here.
     // abort(false) keeps the resume record, so the file can continue later.
     function onAbort(): void {
       stopListening();
+      reportRetrying(false);
       void upload.abort(false);
       reject(signal!.reason);
     }

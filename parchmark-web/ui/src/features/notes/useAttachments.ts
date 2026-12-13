@@ -35,6 +35,8 @@ export interface UploadProgressState {
 interface Batch {
   controller: AbortController;
   progress: Ref<UploadProgressState | null>;
+  /** A request of the file in flight failed and is being tried again. */
+  retrying: Ref<boolean>;
 }
 
 function errorDetail(caught: unknown): string {
@@ -132,7 +134,8 @@ export function saveBlob(blob: Blob, filename: string): void {
  * their result when another note has become active since.
  *
  * An upload batch belongs to its note and goes on while another note is
- * shown; `uploading` and `progress` describe the batch of the shown note.
+ * shown; `uploading`, `progress` and `retrying` describe the batch of the
+ * shown note.
  * Messages of a batch that ends while its note is hidden are shown the next
  * time that note is. When the calling scope is disposed (the shell unmounts
  * on sign-out), every running batch is aborted and no state changes after.
@@ -176,6 +179,7 @@ export function useAttachments(noteId: MaybeRefOrGetter<string | null>) {
   });
   const uploading = computed(() => shownBatch.value !== null);
   const progress = computed(() => shownBatch.value?.progress.value ?? null);
+  const retrying = computed(() => shownBatch.value?.retrying.value ?? false);
 
   function isShown(id: string): boolean {
     return !disposed && toValue(noteId) === id;
@@ -185,6 +189,7 @@ export function useAttachments(noteId: MaybeRefOrGetter<string | null>) {
     disposed = true;
     generation += 1;
     for (const batch of batches.values()) {
+      batch.retrying.value = false;
       batch.controller.abort(
         new DOMException("The attachments panel closed.", "AbortError"),
       );
@@ -287,6 +292,7 @@ export function useAttachments(noteId: MaybeRefOrGetter<string | null>) {
     const batch: Batch = {
       controller: new AbortController(),
       progress: ref(null),
+      retrying: ref(false),
     };
     const { signal } = batch.controller;
     batches.set(id, batch);
@@ -308,6 +314,10 @@ export function useAttachments(noteId: MaybeRefOrGetter<string | null>) {
               batch.progress.value = { name: file.name, sentBytes, totalBytes };
             },
             signal,
+            (retrying) => {
+              if (signal.aborted) return;
+              batch.retrying.value = retrying;
+            },
           );
         } catch (caught) {
           if (signal.aborted) return;
@@ -321,6 +331,8 @@ export function useAttachments(noteId: MaybeRefOrGetter<string | null>) {
             batchFailureMessage(file, caught, files.slice(index + 1)),
           );
           return;
+        } finally {
+          batch.retrying.value = false;
         }
         // The upload returns no attachment; the server's list has it. A
         // hidden note's list loads when the note is shown again.
@@ -378,6 +390,7 @@ export function useAttachments(noteId: MaybeRefOrGetter<string | null>) {
     loading,
     uploading,
     progress,
+    retrying,
     error,
     removingIds,
     downloadingIds,
