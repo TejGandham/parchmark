@@ -234,7 +234,7 @@ For code patterns, conventions, and style, see [`docs/design-docs/code-patterns.
 | Workflow | Trigger | Purpose |
 |-|-|-|
 | `test.yml` | Push/PR to `main` or `develop` | UI lint+test, backend lint+format+types+pytest |
-| `deploy.yml` | Push to main | Build images → push to Forgejo registry → deploy to k3s |
+| `deploy.yml` | Push to main, unless only Markdown files changed | Build images → push to Forgejo registry → deploy to k3s |
 
 Both files live at the meta repository root (`.forgejo/workflows/`) and invoke the web project's make targets with `make -C parchmark-web …`. GitHub mirror workflows are inactive.
 
