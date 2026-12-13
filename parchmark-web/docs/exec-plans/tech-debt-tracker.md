@@ -76,6 +76,14 @@ Known shortcuts, deferred improvements, and open questions.
       offset. A smaller `UPLOAD_CHUNK_BYTES` or a longer Traefik
       `readTimeout` avoids the 504; act on the first report of an upload
       that crawls.
+- [ ] **A deploy can outlast the upload retries.** One measured deploy
+      took the API away for 43 seconds; `UPLOAD_RETRY_DELAYS_MS` adds up
+      to 39. An upload in progress then ends with an error and continues
+      only when the user picks the file again. `deploy.yml` has no path
+      filter, so a docs-only merge restarts production too. Fixes: a
+      longer last retry delay, a path filter in `deploy.yml`, or a
+      rolling update of the backend Deployment (out-of-repo manifest).
+      Act on the first upload that a deploy interrupts.
 - [ ] **The upload failure flows ran in Chromium only.** Network loss,
       reload, note switch, sign-out, token expiry and a backend restart
       during an upload were each run in Chromium. None was run in
