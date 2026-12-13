@@ -91,8 +91,8 @@ const UPLOAD_CHUNK_BYTES = 16 * 1024 * 1024;
 /**
  * Waits between the tries of a request that failed, in milliseconds. The
  * count starts again each time the upload moves forward. The sum, 119
- * seconds or about 2 minutes, is longer than a deploy takes (43 seconds
- * measured).
+ * seconds or about 2 minutes, is longer than a deploy takes the API away;
+ * docs/PRODUCTION_DEPLOYMENT.md gives the measured times.
  */
 const UPLOAD_RETRY_DELAYS_MS = [
   0, 1000, 3000, 5000, 10000, 20000, 20000, 30000, 30000,
