@@ -63,6 +63,14 @@ function reportProgress(index: number, sent: number, total: number): void {
   report(sent, total);
 }
 
+/** Report a retry through the callback of upload call `index`. */
+function reportRetrying(index: number, retrying: boolean): void {
+  const report = api.uploadAttachment.mock.calls[index][4] as (
+    retrying: boolean,
+  ) => void;
+  report(retrying);
+}
+
 function setup(initial: string | null = "n1") {
   const noteId = ref<string | null>(initial);
   scope = effectScope();
@@ -271,6 +279,7 @@ describe("useAttachments upload", () => {
       expect.objectContaining({ name: "c.png" }),
       expect.any(Function),
       expect.any(AbortSignal),
+      expect.any(Function),
     ]);
     expect(api.listAttachments).toHaveBeenCalledTimes(3);
     expect(api.listAttachments).toHaveBeenLastCalledWith("n1");
@@ -383,6 +392,86 @@ describe("useAttachments upload", () => {
     await pending;
     expect(progress.value).toBeNull();
     expect(uploading.value).toBe(false);
+  });
+
+  it("shows the retry of the file in flight until the upload moves forward, and clears it for the next file", async () => {
+    const first = deferred<void>();
+    const second = deferred<void>();
+    api.uploadAttachment
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise);
+    const { upload, retrying } = setup();
+    await flushPromises();
+    expect(retrying.value).toBe(false);
+
+    const pending = upload([file("a.pdf", 400), file("b.pdf", 50)]);
+    await nextTick();
+    expect(retrying.value).toBe(false);
+
+    reportRetrying(0, true);
+    expect(retrying.value).toBe(true);
+    reportRetrying(0, false);
+    expect(retrying.value).toBe(false);
+
+    reportRetrying(0, true);
+    first.resolve();
+    await vi.waitFor(() =>
+      expect(api.uploadAttachment).toHaveBeenCalledTimes(2),
+    );
+    expect(retrying.value).toBe(false);
+
+    reportRetrying(1, true);
+    second.reject(new ApiError(503, "Unavailable"));
+    await pending;
+    expect(retrying.value).toBe(false);
+  });
+
+  it("shows the retry only on the note that owns the upload, and again on return", async () => {
+    const first = deferred<void>();
+    api.uploadAttachment.mockReturnValueOnce(first.promise);
+    const { noteId, upload, retrying } = setup();
+    await flushPromises();
+
+    const pending = upload([file("a.pdf", 400)]);
+    await nextTick();
+    reportRetrying(0, true);
+    expect(retrying.value).toBe(true);
+
+    noteId.value = "n2";
+    await flushPromises();
+    expect(retrying.value).toBe(false);
+
+    noteId.value = "n1";
+    await flushPromises();
+    expect(retrying.value).toBe(true);
+
+    first.resolve();
+    await pending;
+    expect(retrying.value).toBe(false);
+  });
+
+  it("clears the retry when the batch is aborted by disposing the scope, and ignores later reports", async () => {
+    api.uploadAttachment.mockImplementation(
+      (_id: string, _file: File, _progress: unknown, signal: AbortSignal) =>
+        new Promise<void>((_resolve, reject) => {
+          signal.addEventListener("abort", () => reject(signal.reason));
+        }),
+    );
+    const { upload, retrying } = setup();
+    await flushPromises();
+
+    const pending = upload([file("a.pdf")]);
+    await nextTick();
+    reportRetrying(0, true);
+    expect(retrying.value).toBe(true);
+
+    scope.stop();
+    expect(retrying.value).toBe(false);
+    await pending;
+    expect(retrying.value).toBe(false);
+
+    reportRetrying(0, true);
+    expect(retrying.value).toBe(false);
   });
 
   it("shows a failed reload and goes on with the batch", async () => {

@@ -19,6 +19,7 @@ const limits = computed(() => props.controller.limits.value);
 const loading = computed(() => props.controller.loading.value);
 const uploading = computed(() => props.controller.uploading.value);
 const progress = computed(() => props.controller.progress.value);
+const retrying = computed(() => props.controller.retrying.value);
 const error = computed(() => props.controller.error.value);
 const removingIds = computed(() => props.controller.removingIds.value);
 const downloadingIds = computed(() => props.controller.downloadingIds.value);
@@ -139,6 +140,11 @@ function handleFiles(event: Event) {
       >
         {{ percent }}%
       </progress>
+      <!-- Rendered for the whole upload so screen readers know the live region
+           before its text appears; the text changes only with the retry. -->
+      <p class="note-attachments__retrying" role="status" aria-live="polite">
+        <template v-if="retrying">Upload interrupted. Trying again…</template>
+      </p>
     </div>
 
     <p v-if="error" class="note-attachments__error" role="alert">
@@ -328,6 +334,15 @@ function handleFiles(event: Event) {
   white-space: nowrap;
 }
 
+.note-attachments__retrying {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+/* The empty live region stays in the page; this takes back the grid gap. */
+.note-attachments__retrying:empty {
+  margin-top: -4px;
+}
 .note-attachments__percent {
   flex: none;
   margin-left: auto;

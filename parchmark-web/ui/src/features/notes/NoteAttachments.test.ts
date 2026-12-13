@@ -78,6 +78,13 @@ function reportProgress(sentBytes: number, totalBytes: number) {
   report(sentBytes, totalBytes);
 }
 
+/** Report a retry through the callback the last upload call received. */
+function reportRetrying(retrying: boolean) {
+  const calls = api.uploadAttachment.mock.calls;
+  const report = calls[calls.length - 1][4] as (retrying: boolean) => void;
+  report(retrying);
+}
+
 function chooseFiles(input: HTMLInputElement, files: File[]) {
   Object.defineProperty(input, "files", {
     configurable: true,
@@ -320,6 +327,7 @@ describe("NoteAttachments edit mode", () => {
       chosen,
       expect.any(Function),
       expect.any(AbortSignal),
+      expect.any(Function),
     );
     expect(setValue).toHaveBeenCalledWith("");
     const button = wrapper.get(".note-attachments__attach");
@@ -362,6 +370,52 @@ describe("NoteAttachments edit mode", () => {
     upload.resolve();
     await flushPromises();
     expect(wrapper.find(".note-attachments__progress").exists()).toBe(false);
+  });
+
+  it("says the upload is being tried again, in a polite live region, only while a retry runs", async () => {
+    const upload = deferred<void>();
+    api.uploadAttachment.mockReturnValue(upload.promise);
+    const { wrapper, controller } = mountController(true);
+    await flushPromises();
+
+    void controller.upload([file("report.pdf", 3000)]);
+    await flushPromises();
+    const status = wrapper.get(".note-attachments__progress [role='status']");
+    expect(status.attributes("aria-live")).toBe("polite");
+    expect(status.text()).toBe("");
+    // Nothing inside, so the `:empty` rule that takes back the gap matches.
+    expect(status.element.textContent).toBe("");
+    expect(status.element.children).toHaveLength(0);
+
+    reportRetrying(true);
+    await flushPromises();
+    expect(
+      wrapper.get(".note-attachments__progress [role='status']").text(),
+    ).toBe("Upload interrupted. Trying again…");
+    expect(wrapper.get(".note-attachments__progress").text()).toContain(
+      "report.pdf",
+    );
+
+    reportProgress(1000, 3000);
+    await flushPromises();
+    expect(
+      wrapper.get(".note-attachments__progress [role='status']").text(),
+    ).toBe("Upload interrupted. Trying again…");
+
+    reportRetrying(false);
+    await flushPromises();
+    expect(
+      wrapper.get(".note-attachments__progress [role='status']").text(),
+    ).toBe("");
+    const cleared = wrapper.get(
+      ".note-attachments__progress [role='status']",
+    ).element;
+    expect(cleared.textContent).toBe("");
+    expect(cleared.children).toHaveLength(0);
+    expect(wrapper.text()).not.toContain("Trying again");
+
+    upload.resolve();
+    await flushPromises();
   });
 
   it("hides an upload on another note and shows it again, still blocking a second pick, on return", async () => {

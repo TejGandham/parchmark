@@ -328,14 +328,15 @@ describe("resumable attachment upload", () => {
     await expect(upload).resolves.toBeUndefined();
   });
 
-  it("keeps retrying a stalled upload for longer than a backend restart takes", async () => {
+  it("keeps retrying a stalled upload for about two minutes, longer than a deploy takes, waiting at most 30 seconds at a time", async () => {
     const upload = uploadAttachment("note-1", file);
     const tusUpload = await started();
 
     const delays = tusUpload.options.retryDelays ?? [];
     expect(
       delays.reduce((sum, delay) => sum + delay, 0),
-    ).toBeGreaterThanOrEqual(30_000);
+    ).toBeGreaterThanOrEqual(110_000);
+    expect(Math.max(...delays)).toBeLessThanOrEqual(30_000);
 
     tusUpload.options.onSuccess!({ lastResponse: fakeResponse(204) });
     await expect(upload).resolves.toBeUndefined();

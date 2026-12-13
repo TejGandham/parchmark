@@ -332,8 +332,16 @@ describe("uploadAttachment with the real tus-js-client", () => {
         : { status: 401 };
     };
 
-    await settle(uploadAttachment("n1", pdf("abcd")));
+    const reports: boolean[] = [];
 
+    await settle(
+      uploadAttachment("n1", pdf("abcd"), undefined, undefined, (retrying) =>
+        reports.push(retrying),
+      ),
+    );
+
+    // A request repeated after a renewed sign-in is not an interruption.
+    expect(reports).toEqual([]);
     expect(refreshCalls).toBe(1);
     expect(methods()).toEqual(["POST", "PATCH", "HEAD", "PATCH"]);
     expect(sent[1].headers.Authorization).toBe("Bearer first-token");
@@ -458,6 +466,145 @@ describe("uploadAttachment with the real tus-js-client", () => {
 
     await expect(upload).rejects.toBe(reason);
     expect(methods()).toEqual(["POST", "PATCH", "HEAD"]);
+  });
+
+  it("rides out a 45-second outage: continues from the stored offset with no new upload and no error", async () => {
+    const file = pdf("abcd");
+    await interruptedUpload(file);
+    let down = true;
+    setTimeout(() => (down = false), 45_000);
+    server = (request) => {
+      if (down) return { status: 503 };
+      if (request.method === "HEAD") return offset(2, 4);
+      if (request.method === "POST") return created();
+      return accepted(4);
+    };
+
+    await settle(uploadAttachment("n1", file));
+
+    expect(methods()).not.toContain("POST");
+    expect(methods().slice(-2)).toEqual(["HEAD", "PATCH"]);
+    expect(sent.at(-1)!.headers["Upload-Offset"]).toBe("2");
+    expect(sent.at(-1)!.bodyBytes).toBe(2);
+    expect(resumeRecords()).toEqual({});
+  });
+
+  it("reports the retry over as soon as the retried offset request is answered, before the PATCH after it", async () => {
+    const file = pdf("abcd");
+    await interruptedUpload(file);
+    let heads = 0;
+    server = (request) => {
+      if (request.method !== "HEAD") return "no-answer-yet";
+      heads += 1;
+      return heads === 1 ? { status: 503 } : offset(2, 4);
+    };
+    const controller = new AbortController();
+    const reports: boolean[] = [];
+
+    const upload = uploadAttachment(
+      "n1",
+      file,
+      undefined,
+      controller.signal,
+      (retrying) => reports.push(retrying),
+    );
+    upload.catch(() => undefined);
+    await until(() => methods().includes("PATCH"));
+
+    expect(methods()).toEqual(["HEAD", "HEAD", "PATCH"]);
+    expect(reports).toEqual([true, false]);
+    controller.abort(new DOMException("Done", "AbortError"));
+  });
+
+  it("reports the retry again when a PATCH fails after a good offset request, and its end at the next good answer", async () => {
+    const file = pdf("abcd");
+    await interruptedUpload(file);
+    let heads = 0;
+    let patches = 0;
+    server = (request) => {
+      if (request.method === "HEAD") {
+        heads += 1;
+        return heads === 1 ? { status: 503 } : offset(2, 4);
+      }
+      patches += 1;
+      return patches === 1 ? "network-error" : accepted(4);
+    };
+    const reports: boolean[] = [];
+
+    await settle(
+      uploadAttachment("n1", file, undefined, undefined, (retrying) =>
+        reports.push(retrying),
+      ),
+    );
+
+    expect(methods()).toEqual(["HEAD", "HEAD", "PATCH", "HEAD", "PATCH"]);
+    expect(reports).toEqual([true, false, true, false]);
+  });
+
+  it("reports the retry over when an abort stops the upload during a retry", async () => {
+    server = (request) =>
+      request.method === "POST" ? created() : "network-error";
+    const controller = new AbortController();
+    const reports: boolean[] = [];
+    const upload = uploadAttachment(
+      "n1",
+      pdf("abcd"),
+      undefined,
+      controller.signal,
+      (retrying) => reports.push(retrying),
+    );
+    upload.catch(() => undefined);
+    await until(waitingForSecondRetry);
+    expect(reports).toEqual([true]);
+
+    controller.abort(new DOMException("Signed out", "AbortError"));
+
+    expect(reports).toEqual([true, false]);
+  });
+
+  it("reports the retry over when a retried offset request finds the file already complete", async () => {
+    const file = pdf("abcd");
+    await interruptedUpload(file);
+    let heads = 0;
+    server = () => {
+      heads += 1;
+      return heads === 1 ? { status: 503 } : offset(4, 4);
+    };
+    const reports: boolean[] = [];
+
+    await settle(
+      uploadAttachment("n1", file, undefined, undefined, (retrying) =>
+        reports.push(retrying),
+      ),
+    );
+
+    expect(methods()).toEqual(["HEAD", "HEAD"]);
+    expect(reports).toEqual([true, false]);
+  });
+
+  it("ends with the existing error and keeps the record after an outage longer than every retry", async () => {
+    const file = pdf("abcd");
+    await interruptedUpload(file);
+    const records = resumeRecords();
+    server = () => ({ status: 503 });
+    const reports: boolean[] = [];
+
+    const caught = await failure(
+      uploadAttachment("n1", file, undefined, undefined, (retrying) =>
+        reports.push(retrying),
+      ),
+    );
+
+    expect(caught).toBeInstanceOf(ApiError);
+    expect(caught).toMatchObject({
+      status: 503,
+      detail:
+        "The upload stopped (HTTP 503). Choose the file again to continue it.",
+    });
+    // The first offset request and one more for each of the nine waits.
+    expect(methods()).toEqual(Array.from({ length: 10 }, () => "HEAD"));
+    expect(resumeRecords()).toEqual(records);
+    expect(reports).toEqual([true, false]);
   });
 
   it("ends with status 0 and keeps the record when no request gets an answer", async () => {
