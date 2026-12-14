@@ -4,30 +4,21 @@ MCP server for managing ParchMark notes and publishing artifacts via Claude Code
 
 ## Installation
 
-```bash
-# Run directly
-uvx --from git+https://github.com/TejGandham/parchmark-mcp parchmark-mcp
+The server runs from a checkout of the ParchMark repository, and this directory is its only source.
+The standalone `parchmark-mcp` repository is retired.
 
-# Or install
-pip install git+https://github.com/TejGandham/parchmark-mcp
+```bash
+uv run --project /path/to/parchmark/parchmark-mcp parchmark-mcp
 ```
+
+Replace `/path/to/parchmark` with the absolute path of your checkout.
+[docs/INSTALL.md](docs/INSTALL.md) has the setup for each MCP client.
 
 ## Upgrading
 
-> **Caveat:** the `uvx --from git+…` install above is **unpinned**, but `uvx` caches the resolved
-> git commit and reuses it — it does **not** re-pull new commits on its own. New releases will not
-> appear until you bust the cache:
->
-> ```bash
-> # Re-fetch the default-branch HEAD and rebuild the cached environment
-> uvx --refresh --from git+https://github.com/TejGandham/parchmark-mcp parchmark-mcp
-> # …or just clear this package's cache so the next launch re-resolves
-> uv cache clean parchmark-mcp
-> ```
->
-> Then **restart your MCP client** (Claude Code/Desktop, opencode) so it relaunches the server — a
-> running client keeps the old process until restarted. See [docs/INSTALL.md](docs/INSTALL.md#upgrading)
-> for details and the `pip`/`uv pip` equivalents.
+Update the checkout, then restart your MCP client (Claude Code/Desktop, opencode). The server runs
+the code that is checked out, and a running client keeps the old process until it restarts. See
+[docs/INSTALL.md](docs/INSTALL.md#upgrading).
 
 ## Configuration
 
@@ -62,7 +53,7 @@ an authentication error.
 claude mcp add parchmark -s user \
   -e "PARCHMARK_URL=https://your-instance/api" \
   -e "PARCHMARK_TOKEN=pmat_your-token" \
-  -- uvx --from git+https://github.com/TejGandham/parchmark-mcp parchmark-mcp
+  -- uv run --project /path/to/parchmark/parchmark-mcp parchmark-mcp
 ```
 
 Or manually add to `.mcp.json`:
@@ -71,8 +62,8 @@ Or manually add to `.mcp.json`:
 {
   "mcpServers": {
     "parchmark": {
-      "command": "uvx",
-      "args": ["--from", "git+https://github.com/TejGandham/parchmark-mcp", "parchmark-mcp"],
+      "command": "uv",
+      "args": ["run", "--project", "/path/to/parchmark/parchmark-mcp", "parchmark-mcp"],
       "env": {
         "PARCHMARK_URL": "https://parchmark.example.com/api",
         "PARCHMARK_TOKEN": "pmat_your-token"
@@ -139,9 +130,7 @@ parchmark-mcp/
 ## Development
 
 ```bash
-# Clone and install
-git clone https://github.com/TejGandham/parchmark-mcp
-cd parchmark-mcp
+# Install, from this directory of a checkout
 uv sync --all-extras
 
 # Run tests
