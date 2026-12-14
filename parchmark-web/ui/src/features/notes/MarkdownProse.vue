@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, ref } from "vue";
 
 import { renderMarkdown, renderMarkdownBody } from "./markdownRender";
+import { useMermaidDiagrams } from "./useMermaidDiagrams";
 
 const props = defineProps<{
   markdown: string;
@@ -17,10 +18,13 @@ const renderedMarkdown = computed(() => {
     ? renderMarkdown(props.markdown, options)
     : renderMarkdownBody(props.markdown, options);
 });
+
+const prose = ref<HTMLElement | null>(null);
+useMermaidDiagrams(prose, renderedMarkdown, () => props.linksInNewTab);
 </script>
 
 <template>
-  <div class="prose" v-html="renderedMarkdown" />
+  <div ref="prose" class="prose" v-html="renderedMarkdown" />
 </template>
 
 <style scoped>
@@ -200,5 +204,60 @@ const renderedMarkdown = computed(() => {
   background: var(--surface-2);
   border: 1px solid var(--line);
   border-radius: var(--r);
+}
+
+/* A diagram shows as its source until Mermaid has drawn it, and when Mermaid cannot. */
+.prose :deep(.mermaid:not([data-diagram="drawn"])) {
+  color: var(--text-2);
+  font-family: var(--mono);
+  font-size: 0.86em;
+  line-height: 1.6;
+  text-align: left;
+  white-space: pre-wrap;
+}
+
+/* A subgraph can carry a fill its author chose, light or dark. An edge in the box colour keeps its title readable on both. */
+.prose :deep(.mermaid .cluster-label) {
+  text-shadow:
+    0 0 2px var(--surface-2),
+    0 0 2px var(--surface-2),
+    0 0 5px var(--surface-2);
+}
+
+.prose :deep(.mermaid-source) {
+  padding: 0;
+  margin: 0;
+  color: var(--text);
+  font: inherit;
+  white-space: pre-wrap;
+  background: none;
+  border: 0;
+  box-shadow: none;
+}
+
+.prose :deep(.mermaid-error) {
+  margin: 0.9em 0 0;
+  color: var(--danger);
+  font-family: var(--sans);
+  white-space: normal;
+}
+</style>
+
+<style>
+/*
+ * Mermaid's dark mode takes its colour scale down to black, and a mindmap draws its branches and nodes
+ * in that scale. No theme setting changes it, so the Desk lamp theme sets them here.
+ */
+[data-theme="dark"] .prose .mermaid .mindmapDiagram [class*="section-edge-"] {
+  stroke: var(--n400) !important;
+}
+
+[data-theme="dark"]
+  .prose
+  .mermaid
+  .mindmapDiagram
+  .mindmap-node:not(.section-root)
+  :is(.node-bkg, .label-container) {
+  fill: var(--n200) !important;
 }
 </style>

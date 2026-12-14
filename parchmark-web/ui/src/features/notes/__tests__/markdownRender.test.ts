@@ -1,3 +1,4 @@
+import DOMPurify from "dompurify";
 import { describe, expect, it } from "vitest";
 
 import { renderMarkdown, renderMarkdownBody } from "../markdownRender";
@@ -101,6 +102,79 @@ describe("renderMarkdown links", () => {
     for (const link of links) {
       expect(link.hasAttribute("target")).toBe(false);
       expect(link.hasAttribute("rel")).toBe(false);
+    }
+  });
+
+  const FORM =
+    '<form action="https://example.com/search"><button>Go</button></form>';
+  const AREA =
+    '<img src="map.png" usemap="#m" alt=""><map name="m"><area shape="rect" coords="0,0,9,9" href="https://example.com/area"></map>';
+
+  function first(html: string, selector: string): Element {
+    const template = document.createElement("template");
+    template.innerHTML = html;
+    return template.content.querySelector(selector)!;
+  }
+
+  it.each([
+    ["a form", FORM, "form"],
+    ["an image-map area", AREA, "area"],
+  ])(
+    "opens %s in a new tab when linksInNewTab is set",
+    (_name, html, selector) => {
+      const element = first(
+        renderMarkdown(html, { linksInNewTab: true }),
+        selector,
+      );
+
+      expect(element.getAttribute("target")).toBe("_blank");
+      expect(element.getAttribute("rel")).toBe("noopener noreferrer");
+    },
+  );
+
+  // Firefox follows a link on a MathML element, and that element cannot take a target.
+  const MATH =
+    '<math href="https://example.com/root"><mrow xlink:href="https://example.com/row"><mi href="https://example.com/mi">x</mi><mtext><a href="https://example.com/inner">in</a></mtext></mrow></math>';
+
+  it("removes the link from a MathML element when linksInNewTab is set", () => {
+    const html = renderMarkdown(MATH, { linksInNewTab: true });
+
+    for (const selector of ["math", "mrow", "mi"]) {
+      const element = first(html, selector);
+      expect(element.hasAttribute("href")).toBe(false);
+      expect(element.hasAttribute("xlink:href")).toBe(false);
+    }
+    const inner = first(html, "a");
+    expect(inner.getAttribute("href")).toBe("https://example.com/inner");
+    expect(inner.getAttribute("target")).toBe("_blank");
+  });
+
+  it("leaves a MathML link unchanged in a note", () => {
+    expect(first(renderMarkdown(MATH), "mi").getAttribute("href")).toBe(
+      "https://example.com/mi",
+    );
+  });
+
+  it("leaves a form and an image-map area unchanged in a note", () => {
+    expect(first(renderMarkdown(FORM), "form").hasAttribute("target")).toBe(
+      false,
+    );
+    expect(first(renderMarkdown(AREA), "area").hasAttribute("target")).toBe(
+      false,
+    );
+  });
+
+  // Mermaid puts hooks of its own on that instance the first time it draws a diagram.
+  it("is not changed by a hook on the default DOMPurify instance", () => {
+    DOMPurify.addHook("afterSanitizeAttributes", (node) => {
+      if (node.tagName === "A") node.setAttribute("target", "_top");
+    });
+    try {
+      const [link] = anchors(renderMarkdown("[page](https://example.com/)"));
+
+      expect(link.hasAttribute("target")).toBe(false);
+    } finally {
+      DOMPurify.removeAllHooks();
     }
   });
 });

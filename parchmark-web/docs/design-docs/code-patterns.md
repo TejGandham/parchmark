@@ -85,8 +85,15 @@ with **`marked`** (`marked.parse(raw, { async: false })`, GFM enabled),
 rewrites `language-mermaid` fences into `<div class="mermaid">` blocks, then
 sanitizes with **`dompurify`** (allowing `input` + `checked`/`disabled`/`type`
 for GFM task lists). `MarkdownProse.vue` wraps the renderer in a `computed` and
-emits via `v-html` into a scoped `.prose` block. Note: mermaid markup is
-produced but no mermaid runtime is wired in this worktree.
+emits via `v-html` into a scoped `.prose` block.
+
+`useMermaidDiagrams(root, html, linksInNewTab)` then replaces each `.mermaid`
+block with the SVG Mermaid draws from the block's text. It redraws when the
+HTML, `linksInNewTab` or the app theme (`data-theme` on `<html>`) changes, and
+drops the result of a draw that a newer one has overtaken. Mermaid is loaded
+through `mermaidLoader.ts`, which the component tests mock. `mermaidTheme.ts`
+builds the settings at each draw: Mermaid cannot read a CSS variable, so the
+design tokens go in as literal values.
 
 Pure note helpers (`extractTitle`, `stripTitle`, `plainPreview`, `wordCount`,
 `readingTime`, `allTags`, `relTime`, `groupByTime`) live in

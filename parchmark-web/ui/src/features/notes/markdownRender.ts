@@ -10,7 +10,7 @@ marked.use({
 });
 
 export interface RenderOptions {
-  /** Open every link except a fragment-only one (#section) in a new tab, with rel="noopener noreferrer". */
+  /** Open every link except a fragment-only one (#section), and every form, in a new tab, with rel="noopener noreferrer". A MathML link is removed. */
   linksInNewTab?: boolean;
 }
 
@@ -32,22 +32,43 @@ export function renderMarkdown(
     ADD_TAGS: ["input"],
     ADD_ATTR: ["checked", "disabled", "type"],
   });
-  return options.linksInNewTab ? openLinksInNewTab(clean) : clean;
+  return options.linksInNewTab ? withLinksInNewTab(clean) : clean;
 }
 
 /**
  * A pass over already-sanitized HTML rather than a DOMPurify hook: hooks on the shared sanitizer would apply to
  * every caller, notes included. It only adds target and rel, so the sanitizer's verdict on each href stands.
  */
-function openLinksInNewTab(html: string): string {
+function withLinksInNewTab(html: string): string {
   const template = document.createElement("template");
   template.innerHTML = html;
-  for (const link of template.content.querySelectorAll("a[href]")) {
-    if (link.getAttribute("href")?.startsWith("#")) continue;
-    link.setAttribute("target", "_blank");
-    link.setAttribute("rel", "noopener noreferrer");
-  }
+  openLinksInNewTab(template.content);
   return template.innerHTML;
+}
+
+const MATHML = "http://www.w3.org/1998/Math/MathML";
+
+/**
+ * Keep everything under `root` from taking the reader's own tab to another page. A link, an image-map area
+ * and a form get target="_blank" and rel="noopener noreferrer"; a fragment-only link (#section) is left
+ * alone. A link inside an SVG may carry its address in xlink:href. A MathML element can carry a link too
+ * (Firefox follows it) and cannot take a target, so it loses the link.
+ */
+export function openLinksInNewTab(root: ParentNode): void {
+  for (const element of root.querySelectorAll("a, area, form")) {
+    if (element.localName !== "form") {
+      const href =
+        element.getAttribute("href") ?? element.getAttribute("xlink:href");
+      if (href === null || href.startsWith("#")) continue;
+    }
+    element.setAttribute("target", "_blank");
+    element.setAttribute("rel", "noopener noreferrer");
+  }
+  for (const element of root.querySelectorAll("math, math *")) {
+    if (element.namespaceURI !== MATHML) continue;
+    element.removeAttribute("href");
+    element.removeAttribute("xlink:href");
+  }
 }
 
 /** Notes: the leading H1 is the title, shown separately, so drop it. */
