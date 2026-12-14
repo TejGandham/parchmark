@@ -37,6 +37,7 @@ pip install git+https://github.com/TejGandham/parchmark-mcp
 |----------|-------------|---------|
 | `PARCHMARK_URL` | API base URL | `https://parchmark.example.com/api` |
 | `PARCHMARK_TOKEN` | Personal API token, sent as `Authorization: Bearer` | `pmat_...` |
+| `PARCHMARK_FILES_DIR` | Optional. The only local folder attachments are uploaded from and downloaded to | `/home/me/parchmark-files` |
 
 The server never sees your password. `PARCHMARK_USERNAME` and `PARCHMARK_PASSWORD` are no longer read.
 
@@ -95,12 +96,27 @@ Or manually add to `.mcp.json`:
 | `list_artifacts` | None | List your artifacts, newest first |
 | `get_artifact` | `artifact_id` | Get one artifact |
 | `set_artifact_visibility` | `artifact_id`, `visibility` | Set `private` (only you) or `unlisted` (anyone with the link); no other value is accepted |
+| `list_attachments` | `note_id` | List the files attached to a note |
+| `upload_attachment` | `note_id`, `file_path` | Attach a file from `PARCHMARK_FILES_DIR` to a note |
+| `download_attachment` | `note_id`, `attachment_id`, `file_name` (optional) | Save an attachment into `PARCHMARK_FILES_DIR` |
+| `delete_attachment` | `note_id`, `attachment_id` | Delete an attachment |
 
 `content_type` is one of `html`, `markdown` or `svg`. Every artifact tool returns the artifact
 `id`, `title`, current `version` number, `content_type`, `visibility` and `url`. The `url` is the
 share link the API returns, of the form `<content origin>/a/<slug>`; the server passes it through
 unchanged. A new artifact is private and still has a `url`, but the link opens for others only after
 `set_artifact_visibility` makes it `unlisted`.
+
+A ```` ```mermaid ```` code fence in Markdown is drawn as a diagram in the app's note read view and
+artifact viewer. The share `url` serves a Markdown artifact as plain text, so the diagram is not
+drawn there.
+
+`upload_attachment` and `download_attachment` work only inside the folder `PARCHMARK_FILES_DIR`
+names; without it they refuse, while `list_attachments` and `delete_attachment` still work. An upload
+path is relative to that folder or absolute, and must resolve (symlinks followed) to a regular file
+inside it. A download is written directly in the folder under the attachment's filename or
+`file_name` (any folder part is dropped) and never overwrites an existing file. The server accepts only certain file types and sizes and
+reports its reason when it refuses a file.
 
 ## Architecture
 
@@ -110,10 +126,12 @@ parchmark-mcp/
 │   ├── __init__.py      # Package version
 │   ├── server.py        # FastMCP server & tools
 │   ├── client.py        # ParchMark API client
+│   ├── files.py         # PARCHMARK_FILES_DIR folder rule
 │   └── models.py        # Pydantic models
 ├── tests/
 │   ├── test_models.py   # Model tests
 │   ├── test_client.py   # Client tests (mocked)
+│   ├── test_files.py    # Folder rule tests (real files)
 │   └── test_server.py   # Server tests (mocked)
 └── pyproject.toml       # Package config
 ```

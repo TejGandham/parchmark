@@ -20,11 +20,13 @@ parchmark-mcp/
 ├── src/parchmark_mcp/
 │   ├── __init__.py      # Package version
 │   ├── server.py        # FastMCP server, MCP tools, singleton client
-│   ├── client.py        # ParchMarkClient with API token auth
-│   └── models.py        # Pydantic models (Note, NoteSummary, etc.)
+│   ├── client.py        # ParchMarkClient with API token auth; tus upload, streamed download
+│   ├── files.py         # PARCHMARK_FILES_DIR folder rule for uploads and downloads
+│   └── models.py        # Pydantic models (Note, NoteSummary, Attachment, etc.)
 ├── tests/
 │   ├── test_models.py   # Model validation tests
 │   ├── test_client.py   # Client tests with respx mocking
+│   ├── test_files.py    # Folder rule tests on real files under tmp_path
 │   └── test_server.py   # Server/tool tests with mocked client
 └── pyproject.toml       # Package config, ruff, pyright settings
 ```
@@ -58,6 +60,7 @@ uv run pre-commit run --all-files     # Run all hooks manually
 |----------|----------|-------------|
 | `PARCHMARK_URL` | Yes | API base URL (e.g., `https://notes.example.com/api`) |
 | `PARCHMARK_TOKEN` | Yes | Personal API token (`pmat_...`), created with `POST /api/auth/tokens` |
+| `PARCHMARK_FILES_DIR` | No | The only local folder `upload_attachment` reads from and `download_attachment` writes to; unset, both refuse |
 
 `PARCHMARK_USERNAME` and `PARCHMARK_PASSWORD` are no longer read.
 
@@ -141,6 +144,13 @@ server_module._client = None  # pyright: ignore[reportPrivateUsage]
 
 - The client sends `Authorization: Bearer <PARCHMARK_TOKEN>` on every request; there is no login or refresh call
 - Personal API tokens do not expire; a revoked token gets a 401, surfaced as a `ToolError`
+
+### Attachments
+
+- Upload is tus 1.0: `POST` creates the upload, `PATCH` sends 8 MiB chunks (`UPLOAD_CHUNK_BYTES`) from one open file handle, `HEAD` gives the offset to resume from after a dropped or 409 `PATCH`. After 3 failures in a row, or any other error, the client `DELETE`s the upload, because unfinished uploads count towards the per-note file limit
+- The `Location` header already starts with `/api`; only its last segment (the upload id, which becomes the attachment id) is used, joined to `PARCHMARK_URL`
+- Attachment errors carry the server's `detail` text; note and artifact calls keep their fixed messages
+- Download streams to disk with exclusive create (`"xb"`), so an existing file or symlink is never overwritten, and removes a partly written file on failure
 
 ### Pyright Strict Mode
 
