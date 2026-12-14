@@ -242,3 +242,22 @@ useMermaidDiagrams(prose, renderedMarkdown, () => props.linksInNewTab);
   white-space: normal;
 }
 </style>
+
+<style>
+/*
+ * Mermaid's dark mode takes its colour scale down to black, and a mindmap draws its branches and nodes
+ * in that scale. No theme setting changes it, so the Desk lamp theme sets them here.
+ */
+[data-theme="dark"] .prose .mermaid .mindmapDiagram [class*="section-edge-"] {
+  stroke: var(--n400) !important;
+}
+
+[data-theme="dark"]
+  .prose
+  .mermaid
+  .mindmapDiagram
+  .mindmap-node:not(.section-root)
+  :is(.node-bkg, .label-container) {
+  fill: var(--n200) !important;
+}
+</style>

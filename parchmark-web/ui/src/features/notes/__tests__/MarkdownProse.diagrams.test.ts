@@ -83,6 +83,15 @@ describe("MarkdownProse diagrams", () => {
     );
   });
 
+  it("does not let a diagram's own directives set CSS or fonts", async () => {
+    mountProse(fence(SOURCE));
+    await flushPromises();
+
+    expect(mermaid.initialize.mock.calls[0][0].secure).toEqual(
+      expect.arrayContaining(["themeCSS", "fontFamily", "altFontFamily"]),
+    );
+  });
+
   it("gives each diagram on the page its own id", async () => {
     const wrapper = mountProse(`${fence(SOURCE)}\n\n${fence(OTHER_SOURCE)}`);
     await flushPromises();

@@ -1,3 +1,4 @@
+import DOMPurify from "dompurify";
 import { describe, expect, it } from "vitest";
 
 import { renderMarkdown, renderMarkdownBody } from "../markdownRender";
@@ -101,6 +102,20 @@ describe("renderMarkdown links", () => {
     for (const link of links) {
       expect(link.hasAttribute("target")).toBe(false);
       expect(link.hasAttribute("rel")).toBe(false);
+    }
+  });
+
+  // Mermaid puts hooks of its own on that instance the first time it draws a diagram.
+  it("is not changed by a hook on the default DOMPurify instance", () => {
+    DOMPurify.addHook("afterSanitizeAttributes", (node) => {
+      if (node.tagName === "A") node.setAttribute("target", "_top");
+    });
+    try {
+      const [link] = anchors(renderMarkdown("[page](https://example.com/)"));
+
+      expect(link.hasAttribute("target")).toBe(false);
+    } finally {
+      DOMPurify.removeAllHooks();
     }
   });
 });

@@ -34,10 +34,12 @@ const THEME_TOKENS: Readonly<Record<string, string>> = {
  * At `strict`, Mermaid sanitizes HTML in labels (scripts and event handlers
  * are removed), ignores `click … call` and removes `javascript:` addresses,
  * so diagram text gets no more trust than the Markdown around it. It still
- * draws `click … href` links. `dagre` keeps the ELK layout chunk, the largest
- * one, out of the page. The colours and the font are the current theme's
- * design tokens, as literal values: Mermaid computes its other colours from
- * them and cannot read a CSS variable.
+ * draws `click … href` links. `secure` names the settings a diagram's own
+ * directives may not change; Mermaid adds these to its own list, which holds
+ * `securityLevel`. `dagre` keeps the ELK layout chunk, the largest one, out of
+ * the page. The colours and the font are the current theme's design tokens,
+ * as literal values: Mermaid computes its other colours from them and cannot
+ * read a CSS variable.
  *
  * A gantt chart is drawn to a width given up front, `diagramWidth`. Without
  * it Mermaid uses the page width, and the chart then shrinks to fit its box.
@@ -59,6 +61,7 @@ export function mermaidConfig(diagramWidth: number): MermaidConfig {
   return {
     startOnLoad: false,
     securityLevel: "strict",
+    secure: ["themeCSS", "fontFamily", "altFontFamily"],
     layout: "dagre",
     suppressErrorRendering: true,
     theme: "base",
