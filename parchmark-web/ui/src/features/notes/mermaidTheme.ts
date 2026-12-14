@@ -34,10 +34,11 @@ const THEME_TOKENS: Readonly<Record<string, string>> = {
  * At `strict`, Mermaid sanitizes HTML in labels (scripts and event handlers
  * are removed), ignores `click … call` and removes `javascript:` addresses,
  * so diagram text gets no more trust than the Markdown around it. It still
- * draws `click … href` links. `secure` names the settings a diagram's own
- * directives may not change; Mermaid adds these to its own list, which holds
- * `securityLevel`. `dagre` keeps the ELK layout chunk, by far the largest one,
- * out of the page, and `layout` is in `secure` so that no diagram fetches it.
+ * draws links, a flowchart's `click … href` for one. `secure` names the
+ * settings a diagram's own directives may not change; Mermaid adds these to
+ * its own list, which holds `securityLevel`. `dagre` keeps the ELK layout
+ * chunk, by far the largest one, out of the page, and `layout` is in `secure`
+ * so that no diagram fetches it.
  * The colours and the font are the current theme's design tokens, as literal
  * values: Mermaid computes its other colours from them and cannot read a CSS
  * variable.

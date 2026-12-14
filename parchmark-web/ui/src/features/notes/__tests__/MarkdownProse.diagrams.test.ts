@@ -412,6 +412,17 @@ describe("MarkdownProse diagrams", () => {
       expect(form.attributes("rel")).toBe("noopener noreferrer");
     });
 
+    it("removes a MathML link in a label when linksInNewTab is set", async () => {
+      mermaid.render.mockResolvedValue({
+        svg: '<svg id="math"><foreignObject><math><mi href="https://example.com/x">x</mi></math></foreignObject></svg>',
+        diagramType: "flowchart",
+      });
+      const wrapper = mountProse(fence(SOURCE), { linksInNewTab: true });
+      await flushPromises();
+
+      expect(wrapper.get(".mermaid mi").attributes("href")).toBeUndefined();
+    });
+
     it("leaves them as Mermaid drew them in a note", async () => {
       const wrapper = mountProse(fence(SOURCE));
       await flushPromises();

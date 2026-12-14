@@ -10,7 +10,7 @@ marked.use({
 });
 
 export interface RenderOptions {
-  /** Open every link except a fragment-only one (#section), and every form, in a new tab, with rel="noopener noreferrer". */
+  /** Open every link except a fragment-only one (#section), and every form, in a new tab, with rel="noopener noreferrer". A MathML link is removed. */
   linksInNewTab?: boolean;
 }
 
@@ -46,10 +46,13 @@ function withLinksInNewTab(html: string): string {
   return template.innerHTML;
 }
 
+const MATHML = "http://www.w3.org/1998/Math/MathML";
+
 /**
- * Give everything under `root` that can take the reader to another page target="_blank" and
- * rel="noopener noreferrer": a link, an image-map area and a form. A fragment-only link (#section) is left
- * alone. A link inside an SVG may carry its address in xlink:href.
+ * Keep everything under `root` from taking the reader's own tab to another page. A link, an image-map area
+ * and a form get target="_blank" and rel="noopener noreferrer"; a fragment-only link (#section) is left
+ * alone. A link inside an SVG may carry its address in xlink:href. A MathML element can carry a link too
+ * (Firefox follows it) and cannot take a target, so it loses the link.
  */
 export function openLinksInNewTab(root: ParentNode): void {
   for (const element of root.querySelectorAll("a, area, form")) {
@@ -60,6 +63,11 @@ export function openLinksInNewTab(root: ParentNode): void {
     }
     element.setAttribute("target", "_blank");
     element.setAttribute("rel", "noopener noreferrer");
+  }
+  for (const element of root.querySelectorAll("math, math *")) {
+    if (element.namespaceURI !== MATHML) continue;
+    element.removeAttribute("href");
+    element.removeAttribute("xlink:href");
   }
 }
 

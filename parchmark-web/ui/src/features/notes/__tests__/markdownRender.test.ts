@@ -132,6 +132,29 @@ describe("renderMarkdown links", () => {
     },
   );
 
+  // Firefox follows a link on a MathML element, and that element cannot take a target.
+  const MATH =
+    '<math href="https://example.com/root"><mrow xlink:href="https://example.com/row"><mi href="https://example.com/mi">x</mi><mtext><a href="https://example.com/inner">in</a></mtext></mrow></math>';
+
+  it("removes the link from a MathML element when linksInNewTab is set", () => {
+    const html = renderMarkdown(MATH, { linksInNewTab: true });
+
+    for (const selector of ["math", "mrow", "mi"]) {
+      const element = first(html, selector);
+      expect(element.hasAttribute("href")).toBe(false);
+      expect(element.hasAttribute("xlink:href")).toBe(false);
+    }
+    const inner = first(html, "a");
+    expect(inner.getAttribute("href")).toBe("https://example.com/inner");
+    expect(inner.getAttribute("target")).toBe("_blank");
+  });
+
+  it("leaves a MathML link unchanged in a note", () => {
+    expect(first(renderMarkdown(MATH), "mi").getAttribute("href")).toBe(
+      "https://example.com/mi",
+    );
+  });
+
   it("leaves a form and an image-map area unchanged in a note", () => {
     expect(first(renderMarkdown(FORM), "form").hasAttribute("target")).toBe(
       false,
