@@ -274,7 +274,10 @@ class ParchMarkClient:
                 reason = str(error) or type(error).__name__
             else:
                 if response.status_code == 204:
-                    offset = _upload_offset(response)
+                    accepted = _upload_offset(response)
+                    if accepted <= offset:
+                        raise ToolError(f"The upload did not move past byte {offset} although the server accepted it")
+                    offset = accepted
                     failures = 0
                     continue
                 if response.status_code != 409:

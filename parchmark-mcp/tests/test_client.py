@@ -659,6 +659,30 @@ async def test_list_attachments_rejects_unexpected_shape(
         await api_client.list_attachments("n1")
 
 
+@pytest.mark.asyncio
+async def test_upload_ends_when_an_accepted_patch_does_not_move_the_offset(
+    api_client: ParchMarkClient, respx_mock: respx.MockRouter, tmp_path: Path, small_chunks: int
+) -> None:
+    """A 204 that reports the offset it started from would repeat the same chunk without end."""
+    path = tmp_path / "data.bin"
+    path.write_bytes(b"0123456789")
+    respx_mock.post(UPLOADS).mock(return_value=created())
+    answers = iter([patched(0)] * 5)
+
+    def stuck(_request: httpx.Request) -> Response:
+        # Five identical answers are enough to show a loop; after them the mock stops it.
+        return next(answers)
+
+    patch = respx_mock.patch(f"{UPLOADS}/7").mock(side_effect=stuck)
+    delete = respx_mock.delete(f"{UPLOADS}/7").mock(return_value=Response(204))
+
+    with pytest.raises(ToolError, match="did not move"):
+        await api_client.upload_attachment("n1", path)
+
+    assert patch.call_count == 1
+    assert delete.called
+
+
 BAD_NOTE_IDS = ["../artifacts/3#", "a/b", "..", ".", "a?b=1", "a%2Fb", "", "a b", "n" * 51]
 
 
