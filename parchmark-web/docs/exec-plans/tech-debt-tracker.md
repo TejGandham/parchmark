@@ -79,16 +79,12 @@ Known shortcuts, deferred improvements, and open questions.
 - [ ] **Each deploy takes the API away for about 15 seconds.** The
       backend Deployment is `Recreate` with one replica (out-of-repo
       manifest), so `/api/` is away from the stop of the old pod
-      until the new one is ready: 13 to 18 seconds in seven measured
+      until the new one is ready: 13 to 18 seconds in the measured
       restarts. An upload in progress waits, shows
       "Upload interrupted. Trying again…" and continues; the retries
       last 119 seconds. A rolling update would close the gap, but the
       migrations would then run while the old code still serves. Act
       when the gap is felt.
-- [ ] **The upload failure flows ran in Chromium only.** Network loss,
-      reload, note switch, sign-out, token expiry and a backend restart
-      during an upload were each run in Chromium. None was run in
-      Firefox.
 - [ ] **Small defects left open in the attachment code.**
 
       - 405, 422 and 500 answers on the upload routes carry no
