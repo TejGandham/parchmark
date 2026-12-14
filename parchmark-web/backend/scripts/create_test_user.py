@@ -3,22 +3,24 @@
 Script to create the default test user (testuser/testpass123), matching app/database/seed.py.
 """
 
+import asyncio
 import sys
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 sys.path.append("..")
 
 from app.auth.auth import get_password_hash
-from app.database.database import SessionLocal
+from app.database.database import AsyncSessionLocal, async_engine
 from app.models.models import User
 
 
-def create_test_user():
+async def create_test_user(db: AsyncSession) -> bool:
     """Create testuser with testpass123 password."""
-    db = SessionLocal()
-
     try:
         # Check if testuser already exists
-        existing_user = db.query(User).filter(User.username == "testuser").first()
+        existing_user = await db.scalar(select(User).where(User.username == "testuser"))
         if existing_user:
             print("User 'testuser' already exists!")
             return True
@@ -28,8 +30,8 @@ def create_test_user():
         test_user = User(username="testuser", password_hash=hashed_password)
 
         db.add(test_user)
-        db.commit()
-        db.refresh(test_user)
+        await db.commit()
+        await db.refresh(test_user)
 
         print(f"Created user 'testuser' with ID: {test_user.id}")
         print("You can now login with:")
@@ -39,12 +41,23 @@ def create_test_user():
 
     except Exception as e:
         print(f"Error creating test user: {e}")
-        db.rollback()
+        await db.rollback()
         return False
+
+
+async def run() -> bool:
+    """Create the test user on a new session, then dispose the engine's connections."""
+    try:
+        async with AsyncSessionLocal() as db:
+            return await create_test_user(db)
     finally:
-        db.close()
+        await async_engine.dispose()
+
+
+def main() -> None:
+    success = asyncio.run(run())
+    sys.exit(0 if success else 1)
 
 
 if __name__ == "__main__":
-    success = create_test_user()
-    sys.exit(0 if success else 1)
+    main()
