@@ -2,6 +2,7 @@
 
 import base64
 import contextlib
+import re
 from pathlib import Path
 from typing import BinaryIO
 
@@ -31,6 +32,20 @@ _ATTACHMENT_LIST = TypeAdapter(list[Attachment])
 
 TUS_HEADERS = {"Tus-Resumable": "1.0.0"}
 TUS_PATCH_CONTENT_TYPE = "application/offset+octet-stream"
+
+_NOTE_ID = re.compile(r"[A-Za-z0-9_-]{1,50}")
+
+
+def _note_segment(note_id: str) -> str:
+    """Return the note id for use as one segment of a request path, or refuse it.
+
+    A note id is text from the caller that goes into the path. Only letters, digits, "-" and "_"
+    pass, so it cannot hold a separator, a dot segment or an escape that a proxy decodes, and
+    cannot send the request, with the token, to another route.
+    """
+    if not _NOTE_ID.fullmatch(note_id):
+        raise ToolError("note_id may hold only letters, digits, '-' and '_', at most 50 characters")
+    return note_id
 
 
 def _api_error(response: httpx.Response) -> ToolError:
@@ -92,7 +107,7 @@ class ParchMarkClient:
 
     async def get_note(self, note_id: str) -> Note:
         """Get a specific note with content."""
-        data = await self._request("GET", f"/notes/{note_id}")
+        data = await self._request("GET", f"/notes/{_note_segment(note_id)}")
         if isinstance(data, list):
             raise ToolError("Unexpected response format")
         return Note.model_validate(data)
@@ -112,7 +127,7 @@ class ParchMarkClient:
         """Update a note's content."""
         data = await self._request(
             "PUT",
-            f"/notes/{note_id}",
+            f"/notes/{_note_segment(note_id)}",
             json_data={"content": content},
         )
         if isinstance(data, list):
@@ -121,7 +136,7 @@ class ParchMarkClient:
 
     async def delete_note(self, note_id: str) -> None:
         """Delete a note."""
-        await self._request("DELETE", f"/notes/{note_id}")
+        await self._request("DELETE", f"/notes/{_note_segment(note_id)}")
 
     async def _artifact_request(self, method: str, path: str, json_data: dict[str, str] | None = None) -> Artifact:
         """Call an artifact endpoint that returns one artifact."""
@@ -192,7 +207,7 @@ class ParchMarkClient:
 
     async def list_attachments(self, note_id: str) -> list[Attachment]:
         """List the files attached to a note."""
-        response = await self._send("GET", f"/notes/{note_id}/attachments")
+        response = await self._send("GET", f"/notes/{_note_segment(note_id)}/attachments")
         try:
             return _ATTACHMENT_LIST.validate_json(response.content)
         except ValidationError:
@@ -200,7 +215,7 @@ class ParchMarkClient:
 
     async def delete_attachment(self, note_id: str, attachment_id: int) -> None:
         """Delete one attachment of a note."""
-        await self._send("DELETE", f"/notes/{note_id}/attachments/{attachment_id}")
+        await self._send("DELETE", f"/notes/{_note_segment(note_id)}/attachments/{attachment_id}")
 
     async def upload_attachment(self, note_id: str, path: Path) -> Attachment:
         """Upload a local file with the tus protocol, in chunks read from one open file handle.
@@ -209,7 +224,7 @@ class ParchMarkClient:
         reports; after UPLOAD_MAX_ATTEMPTS failures in a row, or any other error,
         the upload is deleted so it no longer counts towards the note's file limit.
         """
-        uploads = f"/notes/{note_id}/attachments/uploads"
+        uploads = f"/notes/{_note_segment(note_id)}/attachments/uploads"
         try:
             handle = path.open("rb")
         except OSError as error:
@@ -277,7 +292,7 @@ class ParchMarkClient:
 
     async def download_attachment(self, note_id: str, attachment_id: int, destination: Path) -> DownloadedAttachment:
         """Stream an attachment to ``destination``, which must not exist yet; a partial file is removed."""
-        url = f"{self.base_url}/notes/{note_id}/attachments/{attachment_id}"
+        url = f"{self.base_url}/notes/{_note_segment(note_id)}/attachments/{attachment_id}"
         try:
             async with self._http.stream("GET", url) as response:
                 if response.status_code >= 400:

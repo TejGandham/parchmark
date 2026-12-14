@@ -145,6 +145,11 @@ server_module._client = None  # pyright: ignore[reportPrivateUsage]
 - The client sends `Authorization: Bearer <PARCHMARK_TOKEN>` on every request; there is no login or refresh call
 - Personal API tokens do not expire; a revoked token gets a 401, surfaced as a `ToolError`
 
+### Note Ids in Request Paths
+
+- A note id is text from the caller and goes into the request path. `_note_segment` in `client.py` lets only letters, digits, `-` and `_` through (at most 50 characters), so an id cannot carry a separator, a dot segment or an escape and send the request, with the token, to another route. Build every path that holds a note id through it
+- Artifact, attachment and upload ids are integers
+
 ### Attachments
 
 - Upload is tus 1.0: `POST` creates the upload, `PATCH` sends 8 MiB chunks (`UPLOAD_CHUNK_BYTES`) from one open file handle, `HEAD` gives the offset to resume from after a dropped or 409 `PATCH`. After 3 failures in a row, or any other error, the client `DELETE`s the upload, because unfinished uploads count towards the per-note file limit

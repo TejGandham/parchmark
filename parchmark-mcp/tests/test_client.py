@@ -2,12 +2,13 @@
 
 import base64
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 
 import httpx
 import pytest
 import respx
+from fastmcp.exceptions import ToolError
 from httpx import Response
 
 from parchmark_mcp.client import ParchMarkClient
@@ -656,3 +657,46 @@ async def test_list_attachments_rejects_unexpected_shape(
     respx_mock.get(f"{API}/notes/n1/attachments").mock(return_value=Response(200, json={"id": 7}))
     with pytest.raises(ToolError, match="Unexpected response format"):
         await api_client.list_attachments("n1")
+
+
+BAD_NOTE_IDS = ["../artifacts/3#", "a/b", "..", ".", "a?b=1", "a%2Fb", "", "a b", "n" * 51]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("note_id", BAD_NOTE_IDS)
+async def test_a_note_id_that_is_not_one_plain_path_segment_sends_nothing(
+    client: ParchMarkClient, respx_mock: respx.MockRouter, tmp_path: Path, note_id: str
+) -> None:
+    """A note id goes into the request path; one that could change the route is refused before any request."""
+    route = respx_mock.route().mock(return_value=Response(200, json={}))
+    source = tmp_path / "a.txt"
+    source.write_text("x")
+    destination = tmp_path / "out.txt"
+    calls: list[Callable[[], Awaitable[object]]] = [
+        lambda: client.get_note(note_id),
+        lambda: client.update_note(note_id, "# T"),
+        lambda: client.delete_note(note_id),
+        lambda: client.list_attachments(note_id),
+        lambda: client.delete_attachment(note_id, 1),
+        lambda: client.upload_attachment(note_id, source),
+        lambda: client.download_attachment(note_id, 1, destination),
+    ]
+
+    for call in calls:
+        with pytest.raises(ToolError, match="note_id"):
+            await call()
+
+    assert not route.called
+    assert not destination.exists()
+
+
+@pytest.mark.asyncio
+async def test_a_note_id_of_letters_digits_dash_and_underscore_is_sent_as_it_is(
+    client: ParchMarkClient, respx_mock: respx.MockRouter
+) -> None:
+    route = respx_mock.get("https://api.example.com/notes/Note_1-a/attachments").mock(
+        return_value=Response(200, json=[])
+    )
+
+    assert await client.list_attachments("Note_1-a") == []
+    assert route.called
