@@ -20,7 +20,7 @@ const renderedMarkdown = computed(() => {
 });
 
 const prose = ref<HTMLElement | null>(null);
-useMermaidDiagrams(prose, renderedMarkdown);
+useMermaidDiagrams(prose, renderedMarkdown, () => props.linksInNewTab);
 </script>
 
 <template>
@@ -214,6 +214,14 @@ useMermaidDiagrams(prose, renderedMarkdown);
   line-height: 1.6;
   text-align: left;
   white-space: pre-wrap;
+}
+
+/* A subgraph can carry a fill its author chose, light or dark. An edge in the box colour keeps its title readable on both. */
+.prose :deep(.mermaid .cluster-label) {
+  text-shadow:
+    0 0 2px var(--surface-2),
+    0 0 2px var(--surface-2),
+    0 0 5px var(--surface-2);
 }
 
 .prose :deep(.mermaid-source) {

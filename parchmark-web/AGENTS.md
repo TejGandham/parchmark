@@ -190,7 +190,8 @@ For code patterns, conventions, and style, see [`docs/design-docs/code-patterns.
 
 ### Markdown
 - Frontend rendering lives in `ui/src/features/notes/markdownRender.ts`: `marked` (GFM) → rewrite `language-mermaid` fences into `<div class="mermaid">` → sanitize with `dompurify` (allows GFM task-list `input`s). `stripTitle()` (in `noteMockHelpers.ts`) drops the leading H1 before rendering a note (`renderMarkdownBody`; artifacts use `renderMarkdown` and keep it); `MarkdownProse.vue` emits via `v-html`
-- Mermaid blocks are produced as markup only — **no mermaid runtime is wired** in this worktree
+- `useMermaidDiagrams.ts` draws each `.mermaid` block in the read view as an SVG. Mermaid is a dynamic import (`mermaidLoader.ts`), fetched the first time a page shows a diagram. `mermaidTheme.ts` holds its settings: `securityLevel: "strict"` (diagram text gets no more trust than the Markdown around it), the `dagre` layout (keeps the ELK chunk out of the page) and colours read from the design tokens, so a theme switch redraws. A block that cannot be drawn keeps its source with Mermaid's error line under it
+- Mermaid's SVG goes into the page as Mermaid made it, not through `dompurify`. Mermaid still draws `click … href` links at `strict`, so with `linksInNewTab` they get the same `target`/`rel` as the Markdown's own links
 - Backend (`backend/app/utils/markdown.py`) extracts the H1 title for note records; FE and BE title/H1 handling must stay in sync — use the `parchmark-markdown-sync` skill after editing either
 
 ### Auth (frontend)

@@ -32,22 +32,31 @@ export function renderMarkdown(
     ADD_TAGS: ["input"],
     ADD_ATTR: ["checked", "disabled", "type"],
   });
-  return options.linksInNewTab ? openLinksInNewTab(clean) : clean;
+  return options.linksInNewTab ? withLinksInNewTab(clean) : clean;
 }
 
 /**
  * A pass over already-sanitized HTML rather than a DOMPurify hook: hooks on the shared sanitizer would apply to
  * every caller, notes included. It only adds target and rel, so the sanitizer's verdict on each href stands.
  */
-function openLinksInNewTab(html: string): string {
+function withLinksInNewTab(html: string): string {
   const template = document.createElement("template");
   template.innerHTML = html;
-  for (const link of template.content.querySelectorAll("a[href]")) {
-    if (link.getAttribute("href")?.startsWith("#")) continue;
+  openLinksInNewTab(template.content);
+  return template.innerHTML;
+}
+
+/**
+ * Give every link under `root`, except a fragment-only one (#section), target="_blank" and
+ * rel="noopener noreferrer". A link inside an SVG may carry its address in xlink:href.
+ */
+export function openLinksInNewTab(root: ParentNode): void {
+  for (const link of root.querySelectorAll("a")) {
+    const href = link.getAttribute("href") ?? link.getAttribute("xlink:href");
+    if (href === null || href.startsWith("#")) continue;
     link.setAttribute("target", "_blank");
     link.setAttribute("rel", "noopener noreferrer");
   }
-  return template.innerHTML;
 }
 
 /** Notes: the leading H1 is the title, shown separately, so drop it. */

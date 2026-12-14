@@ -26,8 +26,8 @@ function fakeMermaid() {
 /** Every mounted component watches the page theme, so each test unmounts its own. */
 const mounted: { unmount: () => void }[] = [];
 
-function mountProse(markdown: string) {
-  const wrapper = mount(MarkdownProse, { props: { markdown } });
+function mountProse(markdown: string, props: { linksInNewTab?: boolean } = {}) {
+  const wrapper = mount(MarkdownProse, { props: { markdown, ...props } });
   mounted.push(wrapper);
   return wrapper;
 }
@@ -43,6 +43,8 @@ describe("MarkdownProse diagrams", () => {
 
   afterEach(() => {
     for (const wrapper of mounted.splice(0)) wrapper.unmount();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
     document.documentElement.removeAttribute("data-theme");
     document.documentElement.removeAttribute("style");
     Reflect.deleteProperty(document, "fonts");
@@ -161,7 +163,9 @@ describe("MarkdownProse diagrams", () => {
     mountProse(fence(SOURCE));
     await flushPromises();
     expect(mermaid.initialize).toHaveBeenLastCalledWith(
-      expect.objectContaining({ darkMode: false }),
+      expect.objectContaining({
+        themeVariables: expect.objectContaining({ darkMode: false }),
+      }),
     );
 
     document.documentElement.dataset.theme = "dark";
@@ -170,7 +174,9 @@ describe("MarkdownProse diagrams", () => {
     expect(mermaid.render).toHaveBeenCalledTimes(2);
     expect(mermaid.render.mock.calls[1][1]).toBe(SOURCE);
     expect(mermaid.initialize).toHaveBeenLastCalledWith(
-      expect.objectContaining({ darkMode: true }),
+      expect.objectContaining({
+        themeVariables: expect.objectContaining({ darkMode: true }),
+      }),
     );
   });
 
@@ -199,8 +205,25 @@ describe("MarkdownProse diagrams", () => {
     await flushPromises();
 
     const config = mermaid.initialize.mock.calls[0][0];
-    expect(config.themeVariables).toEqual({});
+    expect(config.themeVariables).toEqual({ darkMode: false });
     expect("fontFamily" in config).toBe(false);
+  });
+
+  it("gives Mermaid the width of the diagram's box for a gantt chart", async () => {
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(629);
+    mountProse(fence(SOURCE));
+    await flushPromises();
+
+    expect(mermaid.initialize).toHaveBeenCalledWith(
+      expect.objectContaining({ gantt: { useWidth: 629 } }),
+    );
+  });
+
+  it("gives Mermaid no gantt width when the box has no width", async () => {
+    mountProse(fence(SOURCE));
+    await flushPromises();
+
+    expect("gantt" in mermaid.initialize.mock.calls[0][0]).toBe(false);
   });
 
   it("waits for the page's fonts before it measures a diagram", async () => {
@@ -219,6 +242,21 @@ describe("MarkdownProse diagrams", () => {
 
     fontsLoaded();
     await flushPromises();
+
+    expect(wrapper.find(".mermaid svg").exists()).toBe(true);
+  });
+
+  it("draws after three seconds when the fonts have not finished loading", async () => {
+    vi.useFakeTimers();
+    Object.defineProperty(document, "fonts", {
+      configurable: true,
+      value: { ready: new Promise<void>(() => {}) },
+    });
+    const wrapper = mountProse(fence(SOURCE));
+    await vi.advanceTimersByTimeAsync(2999);
+    expect(mermaid.render).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(1);
 
     expect(wrapper.find(".mermaid svg").exists()).toBe(true);
   });
@@ -313,6 +351,78 @@ describe("MarkdownProse diagrams", () => {
 
     expect(wrapper.find(".mermaid-error").exists()).toBe(false);
     expect(wrapper.find(".mermaid svg").exists()).toBe(true);
+  });
+
+  describe("links inside a diagram", () => {
+    const LINKED_SVG = [
+      '<svg id="linked">',
+      '<a xlink:href="https://example.com/a"><g class="node"></g></a>',
+      '<a href="https://example.com/b" target="_self"><g class="node"></g></a>',
+      '<a href="#section"><g class="node"></g></a>',
+      '<a><g class="node"></g></a>',
+      "</svg>",
+    ].join("");
+
+    beforeEach(() => {
+      mermaid.render.mockResolvedValue({
+        svg: LINKED_SVG,
+        diagramType: "flowchart",
+      });
+    });
+
+    it("opens them in a new tab when linksInNewTab is set", async () => {
+      const wrapper = mountProse(fence(SOURCE), { linksInNewTab: true });
+      await flushPromises();
+
+      const [xlink, plain, fragment, bare] = wrapper.findAll(".mermaid a");
+      for (const link of [xlink, plain]) {
+        expect(link.attributes("target")).toBe("_blank");
+        expect(link.attributes("rel")).toBe("noopener noreferrer");
+      }
+      for (const link of [fragment, bare]) {
+        expect(link.attributes("target")).toBeUndefined();
+        expect(link.attributes("rel")).toBeUndefined();
+      }
+    });
+
+    it("leaves them as Mermaid drew them in a note", async () => {
+      const wrapper = mountProse(fence(SOURCE));
+      await flushPromises();
+
+      const [xlink, plain] = wrapper.findAll(".mermaid a");
+      expect(xlink.attributes("target")).toBeUndefined();
+      expect(plain.attributes("target")).toBe("_self");
+    });
+
+    it("applies a change of linksInNewTab to a drawn diagram", async () => {
+      const wrapper = mountProse(fence(SOURCE));
+      await flushPromises();
+
+      await wrapper.setProps({ linksInNewTab: true });
+      await flushPromises();
+
+      expect(wrapper.get(".mermaid a").attributes("target")).toBe("_blank");
+    });
+  });
+
+  it("lets a wide diagram shrink to 60% of its size and no further", async () => {
+    mermaid.render.mockResolvedValueOnce({
+      svg: '<svg id="wide" width="100%" style="max-width: 1000px;"></svg>',
+      diagramType: "flowchart",
+    });
+    const wrapper = mountProse(fence(SOURCE));
+    await flushPromises();
+
+    const svg = wrapper.get(".mermaid svg").element as SVGSVGElement;
+    expect(svg.style.minWidth).toBe("600px");
+  });
+
+  it("sets no smallest width on a diagram without a natural width", async () => {
+    const wrapper = mountProse(fence(SOURCE));
+    await flushPromises();
+
+    const svg = wrapper.get(".mermaid svg").element as SVGSVGElement;
+    expect(svg.style.minWidth).toBe("");
   });
 
   it("stops drawing once it is unmounted", async () => {
