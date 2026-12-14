@@ -87,12 +87,15 @@ onMounted(async () => {
 // Live refresh: a backend note change from this or another session arrives on
 // the events stream and triggers a single debounced reload of the canonical
 // notes list (the frontend refetches rather than applying event payloads).
+// When the stream reopens after a drop, the list reloads once too, so changes
+// made while the stream was down appear.
 function handleNoteEvent() {
   scheduleRefetch();
 }
 
 const { start: startNoteEvents, stop: stopNoteEvents } = useNoteEvents({
   onEvent: handleNoteEvent,
+  onReconnect: scheduleRefetch,
 });
 
 // Mirror auth into the stream lifecycle: open it on (re)authentication, and on

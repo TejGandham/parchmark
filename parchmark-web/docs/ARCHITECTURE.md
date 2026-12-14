@@ -200,9 +200,9 @@ Alembic's `env.py` overrides `sqlalchemy.url` from `DATABASE_URL` and runs **syn
 
 **Cross-user isolation, three enforcement points:** trigger embeds `user_id`; broker delivers per-user; endpoint subscribes as the authenticated user. A full DB-round-trip isolation test exists (`tests/integration/notes/test_cross_user_event_stream_isolation.py`).
 
-**Frontend:** `services/noteEvents.ts` opens the stream via `requestStream` — plain `fetch` + `ReadableStream`, **not `EventSource`**, precisely so the Bearer header can be attached; one refresh-and-retry on 401 applies **at open only**. Hand-rolled SSE parsing ignores comment/heartbeat frames and malformed JSON. `useNoteEvents` is deliberately **not** a module singleton (per-component lifecycle, idempotent start/stop, auto-stop on unmount). Events are hints, not data: the handler calls `useNotes().scheduleRefetch()` — a module-level **200ms trailing debounce** collapsing bursts into one `fetchNotes`; `cancelScheduledRefetch()` runs on sign-out and shell unmount.
+**Frontend:** `services/noteEvents.ts` opens the stream via `requestStream` — plain `fetch` + `ReadableStream`, **not `EventSource`**, precisely so the Bearer header can be attached; one refresh-and-retry on 401 applies **at open only**. Hand-rolled SSE parsing ignores comment/heartbeat frames and malformed JSON. `useNoteEvents` is deliberately **not** a module singleton (per-component lifecycle, idempotent start/stop, auto-stop on unmount). While started, it reopens a stream that ended or failed, after 1, 2, 5, 10 and then 30 seconds (`NOTE_EVENTS_RETRY_DELAYS_MS`; the last value repeats without end); a 401 or 403 stops the reopening until the next `start()`. The service closes a stream that delivered no bytes for 75 seconds (`NOTE_EVENTS_IDLE_TIMEOUT_MS`; the backend sends a heartbeat every 30) and reports it as failed, so a half-open connection is reopened too. After each reopen the shell calls `scheduleRefetch()` once, which loads the changes made while the stream was down. Events are hints, not data: the handler calls `useNotes().scheduleRefetch()` — a module-level **200ms trailing debounce** collapsing bursts into one `fetchNotes`; `cancelScheduledRefetch()` runs on sign-out and shell unmount.
 
-**Known gaps (deliberate, tracked):** there is **no auto-reconnect** on either side — a dropped stream stays dead until re-auth or remount (frontend), and a dropped LISTEN connection silently stops events for that worker until restart (backend). Plans touching this subsystem should treat reconnect as unbuilt.
+**Known gap (deliberate, tracked):** the backend has **no reconnect** for a dropped LISTEN connection: events silently stop for that worker until it restarts. Plans touching this subsystem should treat that reconnect as unbuilt.
 
 **Recipe — new event kind or source table:** migration (new revision; trigger must embed `user_id`) → payload validation + `NoteEvent` in `note_events.py` → SSE serialization in `routers/notes.py` → frontend `NoteEventKind`/`parseFrame`. The FE type tolerates unknown kinds, so backend-first rollout is safe. Heartbeat/queue limits live in `note_event_streams.py` / `note_events.py` constants; the queue limit and the heartbeat frame string are test-asserted (the 30s interval value itself is not — tests inject their own).
 
@@ -438,7 +438,7 @@ Architectural checkpoints (not command lists — commands live in AGENTS.md):
 
 Deliberate simplifications and latent hazards a plan should treat as facts, not surprises:
 
-- **No SSE reconnect on either side** (frontend stream and backend LISTEN connection); recovery is re-auth/remount or pod restart.
+- **No reconnect for the backend LISTEN connection**; recovery is a pod restart. The frontend reopens its own stream.
 - **Greenfield deployments get no note-events trigger** (migration-only DDL vs `create_all` bootstrap).
 - **422 responses don't match the pinned error shape**, and the FE renders them as bare status text.
 - **`deploy.yml` doesn't wait for `test.yml`** — the test gate is convention, not CI-enforced.
