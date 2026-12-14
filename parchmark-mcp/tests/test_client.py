@@ -604,3 +604,55 @@ async def test_download_error_reports_detail_and_writes_nothing(
         await api_client.download_attachment("n1", 9, destination)
 
     assert not destination.exists()
+
+
+@pytest.mark.asyncio
+async def test_upload_deletes_when_final_lookup_fails(
+    api_client: ParchMarkClient, respx_mock: respx.MockRouter, tmp_path: Path
+) -> None:
+    """If the attachment cannot be confirmed after the last byte, the upload is deleted and a ToolError raised."""
+    from fastmcp.exceptions import ToolError
+
+    path = tmp_path / "data.bin"
+    path.write_bytes(b"0123456789")
+    respx_mock.post(UPLOADS).mock(return_value=created())
+    respx_mock.patch(f"{UPLOADS}/7").mock(return_value=patched(10))
+    respx_mock.get(f"{API}/notes/n1/attachments").mock(side_effect=httpx.ConnectError("down"))
+    delete = respx_mock.delete(f"{UPLOADS}/7").mock(return_value=Response(204))
+
+    with pytest.raises(ToolError, match="down"):
+        await api_client.upload_attachment("n1", path)
+
+    assert delete.called
+
+
+@pytest.mark.asyncio
+async def test_upload_failed_head_ends_upload(
+    api_client: ParchMarkClient, respx_mock: respx.MockRouter, tmp_path: Path
+) -> None:
+    """A HEAD that fails while resuming ends the upload: it is deleted and a ToolError raised."""
+    from fastmcp.exceptions import ToolError
+
+    path = tmp_path / "data.bin"
+    path.write_bytes(b"0123456789")
+    respx_mock.post(UPLOADS).mock(return_value=created())
+    respx_mock.patch(f"{UPLOADS}/7").mock(side_effect=httpx.ReadError("connection dropped"))
+    respx_mock.head(f"{UPLOADS}/7").mock(side_effect=httpx.ConnectError("head down"))
+    delete = respx_mock.delete(f"{UPLOADS}/7").mock(return_value=Response(204))
+
+    with pytest.raises(ToolError, match="head down"):
+        await api_client.upload_attachment("n1", path)
+
+    assert delete.called
+
+
+@pytest.mark.asyncio
+async def test_list_attachments_rejects_unexpected_shape(
+    api_client: ParchMarkClient, respx_mock: respx.MockRouter
+) -> None:
+    """A list answer that is not a list of attachments is reported, not passed on."""
+    from fastmcp.exceptions import ToolError
+
+    respx_mock.get(f"{API}/notes/n1/attachments").mock(return_value=Response(200, json={"id": 7}))
+    with pytest.raises(ToolError, match="Unexpected response format"):
+        await api_client.list_attachments("n1")

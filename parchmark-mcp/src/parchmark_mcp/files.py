@@ -31,15 +31,18 @@ def resolve_upload_path(file_path: str) -> Path:
     folder = files_dir()
     if not file_path:
         raise ToolError("file_path is empty")
+    candidate = folder / file_path
     try:
-        # Not strict: containment is checked before existence, so nothing is said about files outside.
-        resolved = (folder / file_path).resolve()
+        # Containment is checked before existence, so nothing is said about files outside the folder.
+        if not candidate.resolve().is_relative_to(folder):
+            raise ToolError(f"{file_path} is outside {FILES_DIR_ENV} ({folder})")
+        resolved = candidate.resolve(strict=True)
+    except FileNotFoundError:
+        raise ToolError(f"File not found: {file_path}") from None
     except (OSError, RuntimeError) as error:
         raise ToolError(f"Cannot resolve {file_path}: {error}") from None
     if not resolved.is_relative_to(folder):
         raise ToolError(f"{file_path} is outside {FILES_DIR_ENV} ({folder})")
-    if not resolved.exists():
-        raise ToolError(f"File not found: {file_path}")
     if not resolved.is_file():
         raise ToolError(f"{file_path} is not a regular file")
     return resolved

@@ -7,6 +7,7 @@ from typing import BinaryIO
 
 import httpx
 from fastmcp.exceptions import ToolError
+from pydantic import TypeAdapter, ValidationError
 
 from parchmark_mcp.models import (
     Artifact,
@@ -25,6 +26,8 @@ AUTH_FAILED = "Authentication failed - check that PARCHMARK_TOKEN is valid and n
 UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024
 # Failed PATCH attempts in a row after which an upload is given up and deleted.
 UPLOAD_MAX_ATTEMPTS = 3
+
+_ATTACHMENT_LIST = TypeAdapter(list[Attachment])
 
 TUS_HEADERS = {"Tus-Resumable": "1.0.0"}
 TUS_PATCH_CONTENT_TYPE = "application/offset+octet-stream"
@@ -189,10 +192,11 @@ class ParchMarkClient:
 
     async def list_attachments(self, note_id: str) -> list[Attachment]:
         """List the files attached to a note."""
-        data = (await self._send("GET", f"/notes/{note_id}/attachments")).json()
-        if not isinstance(data, list):
-            raise ToolError("Unexpected response format")
-        return [Attachment.model_validate(item) for item in data]  # pyright: ignore[reportUnknownVariableType]
+        response = await self._send("GET", f"/notes/{note_id}/attachments")
+        try:
+            return _ATTACHMENT_LIST.validate_json(response.content)
+        except ValidationError:
+            raise ToolError("Unexpected response format") from None
 
     async def delete_attachment(self, note_id: str, attachment_id: int) -> None:
         """Delete one attachment of a note."""
@@ -225,16 +229,15 @@ class ParchMarkClient:
             upload_path = f"{uploads}/{upload_id}"
             try:
                 await self._send_upload(upload_path, handle, size)
+                for attachment in await self.list_attachments(note_id):
+                    if attachment.id == int(upload_id):
+                        return attachment
+                raise ToolError(f"Upload {upload_id} finished but is not in the note's attachments")
             except Exception as error:
                 await self._delete_upload_quietly(upload_path)
                 if isinstance(error, ToolError):
                     raise
                 raise ToolError(f"Upload of {path.name} failed: {error}") from error
-
-        for attachment in await self.list_attachments(note_id):
-            if attachment.id == int(upload_id):
-                return attachment
-        raise ToolError(f"Upload {upload_id} finished but is not in the note's attachments")
 
     async def _send_upload(self, upload_path: str, handle: BinaryIO, size: int) -> None:
         """PATCH the file from the upload's current offset to its end, resuming after a failed request."""
