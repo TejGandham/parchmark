@@ -37,6 +37,7 @@ async function popTo(path: string): Promise<void> {
 const noteEventsMock = vi.hoisted(() => ({ open: vi.fn() }));
 vi.mock("@/services/noteEvents", () => ({
   NOTE_EVENTS_PATH: "/notes/events",
+  NOTE_EVENTS_IDLE_TIMEOUT_MS: 75_000,
   openNoteEventStream: noteEventsMock.open,
 }));
 
@@ -104,6 +105,8 @@ function setAuthenticated(value: boolean): void {
 
 interface CapturedStreamHandlers {
   onEvent: (event: { kind: string; note_id: string }) => void;
+  onOpen?: () => void;
+  onEnd?: () => void;
   onError?: (error: unknown) => void;
 }
 
@@ -997,6 +1000,32 @@ describe("AppShell live refresh", () => {
     await flushPromises();
 
     expect(wrapper.get(".doc-title").text()).toBe(before);
+    wrapper.unmount();
+  });
+
+  it("reloads the notes list once after the stream reopens, not at the drop", async () => {
+    setAuthenticated(true);
+    const fetchMock = vi.fn(fetchStub);
+    vi.stubGlobal("fetch", fetchMock);
+    const wrapper = mount(AppShell);
+    await flushPromises();
+    const initialGets = noteListGetCount(fetchMock);
+
+    vi.useFakeTimers();
+    lastStreamHandlers().onOpen?.();
+    lastStreamHandlers().onEnd?.();
+    await vi.advanceTimersByTimeAsync(250);
+    expect(noteListGetCount(fetchMock) - initialGets).toBe(0);
+
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(noteEventsMock.open).toHaveBeenCalledTimes(2);
+    lastStreamHandlers().onOpen?.();
+    await vi.advanceTimersByTimeAsync(250);
+    vi.useRealTimers();
+    await flushPromises();
+
+    expect(noteListGetCount(fetchMock) - initialGets).toBe(1);
+    wrapper.unmount();
   });
 
   describe("Artifacts mode", () => {
