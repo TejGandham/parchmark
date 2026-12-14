@@ -74,3 +74,32 @@ class ArtifactsListResponse(BaseModel):
 
     artifacts: list[Artifact]
     count: int
+
+
+class Attachment(BaseModel):
+    """A file attached to a note, as the attachment list route returns it."""
+
+    id: int
+    noteId: str = Field(alias="noteId")
+    filename: str
+    contentType: str = Field(alias="contentType")
+    size: int
+    createdAt: datetime = Field(alias="createdAt")
+
+    model_config = {"populate_by_name": True}
+
+
+class AttachmentsListResponse(BaseModel):
+    """Response for list_attachments tool."""
+
+    attachments: list[Attachment]
+    count: int
+
+
+class DownloadedAttachment(BaseModel):
+    """An attachment written to the local files folder."""
+
+    attachment_id: int
+    filename: str
+    size: int = Field(description="Bytes written")
+    path: str = Field(description="Absolute path of the written file")

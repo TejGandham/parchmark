@@ -10,12 +10,13 @@ This guide covers installing parchmark-mcp for Claude Code, Claude Desktop, and 
 
 ## Environment Variables
 
-All installation methods require these environment variables:
+All installation methods use these environment variables:
 
 | Variable | Required | Description |
 |----------|----------|-------------|
 | `PARCHMARK_URL` | Yes | API base URL (e.g., `https://notes.example.com/api`) |
 | `PARCHMARK_TOKEN` | Yes | Personal API token, sent as `Authorization: Bearer` on every request |
+| `PARCHMARK_FILES_DIR` | No | The only local folder attachments are uploaded from and downloaded to; without it, upload and download refuse |
 
 `PARCHMARK_USERNAME` and `PARCHMARK_PASSWORD` are no longer read. If you are upgrading from a
 username/password setup, replace them with `PARCHMARK_TOKEN` in your MCP client config.
@@ -307,6 +308,16 @@ Once installed, you'll have access to these tools:
 | `list_artifacts` | List your artifacts, newest first |
 | `get_artifact` | Get one artifact by ID |
 | `set_artifact_visibility` | Set an artifact to `private` (owner only) or `unlisted` (anyone with the `url`) |
+| `list_attachments` | List the files attached to a note |
+| `upload_attachment` | Attach a file from `PARCHMARK_FILES_DIR` to a note |
+| `download_attachment` | Save an attachment into `PARCHMARK_FILES_DIR`; never overwrites a file |
+| `delete_attachment` | Delete an attachment |
 
 Each artifact result includes a `url`, the share link the API returns. It opens for other people
 only once the artifact is `unlisted`.
+
+`upload_attachment` and `download_attachment` work only inside the folder `PARCHMARK_FILES_DIR`
+names; without it they refuse, while `list_attachments` and `delete_attachment` still work. An upload
+path is relative to that folder or absolute, and must resolve (symlinks followed) to a regular file
+inside it. A download is written directly in the folder under the attachment's filename or
+`file_name` (any folder part is dropped) and never overwrites an existing file.

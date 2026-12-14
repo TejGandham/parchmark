@@ -3,6 +3,7 @@
 import os
 from collections.abc import Generator
 from datetime import UTC, datetime
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -13,7 +14,10 @@ import parchmark_mcp.server as server_module
 from parchmark_mcp.models import (
     Artifact,
     ArtifactsListResponse,
+    Attachment,
+    AttachmentsListResponse,
     DeleteResponse,
+    DownloadedAttachment,
     Note,
     NotesListResponse,
     NoteSummary,
@@ -327,3 +331,214 @@ async def test_artifact_tools_relay_api_share_url(
         assert result is not None
         assert result["url"] == share_url
         assert result["visibility"] == visibility
+
+
+# --- Attachments -------------------------------------------------------------
+
+ATTACHMENT = Attachment(
+    id=7,
+    noteId="n1",
+    filename="report.pdf",
+    contentType="application/pdf",
+    size=4,
+    createdAt=datetime(2026, 1, 28, 10, 0, tzinfo=UTC),
+)
+
+
+@pytest.fixture
+def files_folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A real PARCHMARK_FILES_DIR holding one file."""
+    folder = tmp_path / "files"
+    folder.mkdir()
+    (folder / "report.pdf").write_bytes(b"%PDF")
+    monkeypatch.setenv("PARCHMARK_FILES_DIR", str(folder))
+    return folder.resolve()
+
+
+@pytest.fixture
+def no_files_folder(monkeypatch: pytest.MonkeyPatch) -> None:
+    """PARCHMARK_FILES_DIR is not set."""
+    monkeypatch.delenv("PARCHMARK_FILES_DIR", raising=False)
+
+
+@pytest.mark.asyncio
+async def test_list_attachments_tool(mock_env: None, mock_client: AsyncMock, no_files_folder: None) -> None:
+    """list_attachments works without the files folder and counts what the client returns."""
+    from parchmark_mcp.server import list_attachments
+
+    mock_client.list_attachments.return_value = [ATTACHMENT]
+
+    result = await list_attachments.fn("n1")
+
+    assert isinstance(result, AttachmentsListResponse)
+    assert result.count == 1
+    assert result.attachments == [ATTACHMENT]
+    mock_client.list_attachments.assert_called_with("n1")
+
+
+@pytest.mark.asyncio
+async def test_delete_attachment_tool(mock_env: None, mock_client: AsyncMock, no_files_folder: None) -> None:
+    """delete_attachment works without the files folder and names what it deleted."""
+    from parchmark_mcp.server import delete_attachment
+
+    mock_client.delete_attachment.return_value = None
+
+    result = await delete_attachment.fn("n1", 7)
+
+    assert isinstance(result, DeleteResponse)
+    assert result.success is True
+    assert "7" in result.message
+    mock_client.delete_attachment.assert_called_with("n1", 7)
+
+
+@pytest.mark.asyncio
+async def test_upload_attachment_tool_passes_resolved_path(
+    mock_env: None, mock_client: AsyncMock, files_folder: Path
+) -> None:
+    """upload_attachment resolves the path inside the folder and returns the client's attachment."""
+    from parchmark_mcp.server import upload_attachment
+
+    mock_client.upload_attachment.return_value = ATTACHMENT
+
+    result = await upload_attachment.fn("n1", "report.pdf")
+
+    assert result == ATTACHMENT
+    mock_client.upload_attachment.assert_called_with("n1", files_folder / "report.pdf")
+
+
+@pytest.mark.asyncio
+async def test_upload_attachment_tool_refuses_without_folder(
+    mock_env: None, mock_client: AsyncMock, no_files_folder: None
+) -> None:
+    """Without PARCHMARK_FILES_DIR, upload refuses before any API call."""
+    from fastmcp.exceptions import ToolError
+
+    from parchmark_mcp.server import upload_attachment
+
+    with pytest.raises(ToolError, match="PARCHMARK_FILES_DIR"):
+        await upload_attachment.fn("n1", "/etc/passwd")
+    mock_client.upload_attachment.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_upload_attachment_tool_refuses_path_outside_folder(
+    mock_env: None, mock_client: AsyncMock, files_folder: Path
+) -> None:
+    """A path outside the folder is refused before any API call."""
+    from fastmcp.exceptions import ToolError
+
+    from parchmark_mcp.server import upload_attachment
+
+    (files_folder.parent / "secret.txt").write_text("secret")
+    with pytest.raises(ToolError, match="outside"):
+        await upload_attachment.fn("n1", "../secret.txt")
+    mock_client.upload_attachment.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_download_attachment_tool_uses_given_name(
+    mock_env: None, mock_client: AsyncMock, files_folder: Path
+) -> None:
+    """With file_name, the file goes directly into the folder under that bare name."""
+    from parchmark_mcp.server import download_attachment
+
+    downloaded = DownloadedAttachment(attachment_id=7, filename="copy.pdf", size=4, path=str(files_folder / "copy.pdf"))
+    mock_client.download_attachment.return_value = downloaded
+
+    result = await download_attachment.fn("n1", 7, "../elsewhere/copy.pdf")
+
+    assert result == downloaded
+    mock_client.download_attachment.assert_called_with("n1", 7, files_folder / "copy.pdf")
+    mock_client.list_attachments.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_download_attachment_tool_defaults_to_attachment_filename(
+    mock_env: None, mock_client: AsyncMock, files_folder: Path
+) -> None:
+    """Without file_name, the attachment's filename from the list route names the file."""
+    from parchmark_mcp.server import download_attachment
+
+    other = ATTACHMENT.model_copy(update={"id": 3, "filename": "other.txt"})
+    mock_client.list_attachments.return_value = [other, ATTACHMENT.model_copy(update={"filename": "notes.md"})]
+
+    await download_attachment.fn("n1", 7)
+
+    mock_client.list_attachments.assert_called_with("n1")
+    mock_client.download_attachment.assert_called_with("n1", 7, files_folder / "notes.md")
+
+
+@pytest.mark.asyncio
+async def test_download_attachment_tool_unknown_attachment(
+    mock_env: None, mock_client: AsyncMock, files_folder: Path
+) -> None:
+    """Without file_name, an id the list route does not show is refused."""
+    from fastmcp.exceptions import ToolError
+
+    from parchmark_mcp.server import download_attachment
+
+    mock_client.list_attachments.return_value = [ATTACHMENT]
+    with pytest.raises(ToolError, match="Attachment 9 not found"):
+        await download_attachment.fn("n1", 9)
+    mock_client.download_attachment.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_download_attachment_tool_refuses_existing_file(
+    mock_env: None, mock_client: AsyncMock, files_folder: Path
+) -> None:
+    """A file already at the destination is refused before any download."""
+    from fastmcp.exceptions import ToolError
+
+    from parchmark_mcp.server import download_attachment
+
+    with pytest.raises(ToolError, match="already exists"):
+        await download_attachment.fn("n1", 7, "report.pdf")
+    mock_client.download_attachment.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_download_attachment_tool_refuses_without_folder(
+    mock_env: None, mock_client: AsyncMock, no_files_folder: None
+) -> None:
+    """Without PARCHMARK_FILES_DIR, download refuses before any API call."""
+    from fastmcp.exceptions import ToolError
+
+    from parchmark_mcp.server import download_attachment
+
+    with pytest.raises(ToolError, match="PARCHMARK_FILES_DIR"):
+        await download_attachment.fn("n1", 7)
+    mock_client.list_attachments.assert_not_called()
+    mock_client.download_attachment.assert_not_called()
+
+
+ATTACHMENT_TOOLS = ["list_attachments", "upload_attachment", "download_attachment", "delete_attachment"]
+
+
+@pytest.mark.asyncio
+async def test_attachment_tool_descriptions() -> None:
+    """The descriptions an agent reads state the folder rule, the server's limits and the no-overwrite rule."""
+    descriptions = {name: (await server_module.mcp.get_tool(name)).description or "" for name in ATTACHMENT_TOOLS}
+
+    for name in ("upload_attachment", "download_attachment"):
+        assert "PARCHMARK_FILES_DIR" in descriptions[name]
+    assert "file type" in descriptions["upload_attachment"]
+    assert "size" in descriptions["upload_attachment"]
+    assert "overwrite" in descriptions["download_attachment"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["create_note", "update_note", "publish_artifact", "update_artifact"])
+async def test_markdown_tools_mention_mermaid(name: str) -> None:
+    """Tools that take Markdown say a mermaid code fence is drawn as a diagram."""
+    description = (await server_module.mcp.get_tool(name)).description or ""
+    assert "```mermaid" in description
+    assert "diagram" in description
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["publish_artifact", "update_artifact"])
+async def test_artifact_tools_say_share_url_does_not_draw_diagrams(name: str) -> None:
+    """The artifact tools say the share url serves Markdown as plain text."""
+    description = (await server_module.mcp.get_tool(name)).description or ""
+    assert "plain text" in description
