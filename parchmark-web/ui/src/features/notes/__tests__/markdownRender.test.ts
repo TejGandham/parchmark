@@ -105,6 +105,42 @@ describe("renderMarkdown links", () => {
     }
   });
 
+  const FORM =
+    '<form action="https://example.com/search"><button>Go</button></form>';
+  const AREA =
+    '<img src="map.png" usemap="#m" alt=""><map name="m"><area shape="rect" coords="0,0,9,9" href="https://example.com/area"></map>';
+
+  function first(html: string, selector: string): Element {
+    const template = document.createElement("template");
+    template.innerHTML = html;
+    return template.content.querySelector(selector)!;
+  }
+
+  it.each([
+    ["a form", FORM, "form"],
+    ["an image-map area", AREA, "area"],
+  ])(
+    "opens %s in a new tab when linksInNewTab is set",
+    (_name, html, selector) => {
+      const element = first(
+        renderMarkdown(html, { linksInNewTab: true }),
+        selector,
+      );
+
+      expect(element.getAttribute("target")).toBe("_blank");
+      expect(element.getAttribute("rel")).toBe("noopener noreferrer");
+    },
+  );
+
+  it("leaves a form and an image-map area unchanged in a note", () => {
+    expect(first(renderMarkdown(FORM), "form").hasAttribute("target")).toBe(
+      false,
+    );
+    expect(first(renderMarkdown(AREA), "area").hasAttribute("target")).toBe(
+      false,
+    );
+  });
+
   // Mermaid puts hooks of its own on that instance the first time it draws a diagram.
   it("is not changed by a hook on the default DOMPurify instance", () => {
     DOMPurify.addHook("afterSanitizeAttributes", (node) => {

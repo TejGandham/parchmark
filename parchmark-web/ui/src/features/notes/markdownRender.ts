@@ -10,7 +10,7 @@ marked.use({
 });
 
 export interface RenderOptions {
-  /** Open every link except a fragment-only one (#section) in a new tab, with rel="noopener noreferrer". */
+  /** Open every link except a fragment-only one (#section), and every form, in a new tab, with rel="noopener noreferrer". */
   linksInNewTab?: boolean;
 }
 
@@ -47,15 +47,19 @@ function withLinksInNewTab(html: string): string {
 }
 
 /**
- * Give every link under `root`, except a fragment-only one (#section), target="_blank" and
- * rel="noopener noreferrer". A link inside an SVG may carry its address in xlink:href.
+ * Give everything under `root` that can take the reader to another page target="_blank" and
+ * rel="noopener noreferrer": a link, an image-map area and a form. A fragment-only link (#section) is left
+ * alone. A link inside an SVG may carry its address in xlink:href.
  */
 export function openLinksInNewTab(root: ParentNode): void {
-  for (const link of root.querySelectorAll("a")) {
-    const href = link.getAttribute("href") ?? link.getAttribute("xlink:href");
-    if (href === null || href.startsWith("#")) continue;
-    link.setAttribute("target", "_blank");
-    link.setAttribute("rel", "noopener noreferrer");
+  for (const element of root.querySelectorAll("a, area, form")) {
+    if (element.localName !== "form") {
+      const href =
+        element.getAttribute("href") ?? element.getAttribute("xlink:href");
+      if (href === null || href.startsWith("#")) continue;
+    }
+    element.setAttribute("target", "_blank");
+    element.setAttribute("rel", "noopener noreferrer");
   }
 }
 

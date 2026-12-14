@@ -86,8 +86,8 @@ function firstLine(error: unknown): string {
  * block exists.
  *
  * A block that cannot be drawn keeps its source, with the reason under it.
- * Mermaid keeps `click … href` links at the strict security level, so
- * `linksInNewTab` applies to them as it does to the Markdown's own links.
+ * A diagram can still hold a link or a form at Mermaid's strict security
+ * level, so `linksInNewTab` applies to them as it does to the Markdown's own.
  */
 export function useMermaidDiagrams(
   root: Readonly<Ref<HTMLElement | null>>,

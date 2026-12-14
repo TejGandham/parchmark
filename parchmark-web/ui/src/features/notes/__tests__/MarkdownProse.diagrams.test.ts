@@ -399,6 +399,19 @@ describe("MarkdownProse diagrams", () => {
       }
     });
 
+    it("opens a form in a label in a new tab when linksInNewTab is set", async () => {
+      mermaid.render.mockResolvedValue({
+        svg: '<svg id="form"><foreignObject><form action="https://example.com/x"><button>Go</button></form></foreignObject></svg>',
+        diagramType: "flowchart",
+      });
+      const wrapper = mountProse(fence(SOURCE), { linksInNewTab: true });
+      await flushPromises();
+
+      const form = wrapper.get(".mermaid form");
+      expect(form.attributes("target")).toBe("_blank");
+      expect(form.attributes("rel")).toBe("noopener noreferrer");
+    });
+
     it("leaves them as Mermaid drew them in a note", async () => {
       const wrapper = mountProse(fence(SOURCE));
       await flushPromises();

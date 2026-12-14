@@ -91,9 +91,9 @@ emits via `v-html` into a scoped `.prose` block.
 block with the SVG Mermaid draws from the block's text. It redraws when the
 HTML, `linksInNewTab` or the app theme (`data-theme` on `<html>`) changes, and
 drops the result of a draw that a newer one has overtaken. Mermaid is loaded
-through `mermaidLoader.ts`, the one module tests mock. `mermaidTheme.ts` builds
-the settings at each draw: Mermaid cannot read a CSS variable, so the design
-tokens go in as literal values.
+through `mermaidLoader.ts`, which the component tests mock. `mermaidTheme.ts`
+builds the settings at each draw: Mermaid cannot read a CSS variable, so the
+design tokens go in as literal values.
 
 Pure note helpers (`extractTitle`, `stripTitle`, `plainPreview`, `wordCount`,
 `readingTime`, `allTags`, `relTime`, `groupByTime`) live in
