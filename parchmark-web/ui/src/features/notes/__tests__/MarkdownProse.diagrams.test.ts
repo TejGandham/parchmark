@@ -83,12 +83,17 @@ describe("MarkdownProse diagrams", () => {
     );
   });
 
-  it("does not let a diagram's own directives set CSS or fonts", async () => {
+  it("does not let a diagram's own directives set CSS, fonts or the layout", async () => {
     mountProse(fence(SOURCE));
     await flushPromises();
 
     expect(mermaid.initialize.mock.calls[0][0].secure).toEqual(
-      expect.arrayContaining(["themeCSS", "fontFamily", "altFontFamily"]),
+      expect.arrayContaining([
+        "themeCSS",
+        "fontFamily",
+        "altFontFamily",
+        "layout",
+      ]),
     );
   });
 
