@@ -222,7 +222,6 @@ export function openNoteEventStream(
       if (finished) {
         return;
       }
-      armIdleTimer();
       handlers.onOpen?.();
       if (response.body) {
         await consumeStream(response.body, handlers.onEvent, armIdleTimer);

@@ -100,7 +100,9 @@ describe("useNoteEvents", () => {
   });
 
   it("records a stream error as non-blocking status without clearing handlers", () => {
-    const { connected, error, start } = useNoteEvents({ onEvent: vi.fn() });
+    const { connected, error, start, stop } = useNoteEvents({
+      onEvent: vi.fn(),
+    });
 
     start();
     const boom = new Error("stream down");
@@ -108,6 +110,7 @@ describe("useNoteEvents", () => {
 
     expect(error.value).toBe(boom);
     expect(connected.value).toBe(false);
+    stop();
   });
 
   it("tears the stream down on component unmount", () => {
@@ -228,6 +231,24 @@ describe("useNoteEvents", () => {
         expect(openNoteEventStreamMock).toHaveBeenCalledTimes(2);
       },
     );
+
+    it("keeps the delay position across stop and start until a stream opens", () => {
+      const { start, stop } = useNoteEvents({ onEvent: vi.fn() });
+      start();
+      passedHandlers(0).onError?.(new Error("down"));
+      vi.advanceTimersByTime(1000);
+      passedHandlers(1).onError?.(new Error("down"));
+
+      stop();
+      start();
+      expect(openNoteEventStreamMock).toHaveBeenCalledTimes(3);
+      passedHandlers(2).onError?.(new Error("down"));
+
+      vi.advanceTimersByTime(4999);
+      expect(openNoteEventStreamMock).toHaveBeenCalledTimes(3);
+      vi.advanceTimersByTime(1);
+      expect(openNoteEventStreamMock).toHaveBeenCalledTimes(4);
+    });
 
     it("reopens after an API error that is not 401 or 403", () => {
       const { start } = useNoteEvents({ onEvent: vi.fn() });

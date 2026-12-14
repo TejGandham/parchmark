@@ -136,7 +136,6 @@ export function useNoteEvents(options: UseNoteEventsOptions) {
     if (handle || retryTimer) {
       return;
     }
-    retryIndex = 0;
     dropped = false;
     error.value = null;
     open();

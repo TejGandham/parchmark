@@ -409,6 +409,36 @@ describe("openNoteEventStream", () => {
       expect((calledInit(fetchMock).signal as AbortSignal).aborted).toBe(true);
     });
 
+    it("counts the idle limit from the request, not from the response opening", async () => {
+      const body = controlledSseResponse();
+      let respond!: (response: Response) => void;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          () =>
+            new Promise<Response>((resolve) => {
+              respond = resolve;
+            }),
+        ),
+      );
+
+      const onOpen = vi.fn();
+      const onError = vi.fn();
+      openNoteEventStream(
+        { onEvent: vi.fn(), onOpen, onError },
+        { idleTimeoutMs: 1000 },
+      );
+      await settle();
+      await vi.advanceTimersByTimeAsync(600);
+      respond(body.response);
+      await settle();
+      expect(onOpen).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(400);
+      await settle();
+      expect(onError).toHaveBeenCalledTimes(1);
+    });
+
     it("calls onError when an open stream sends no bytes in time", async () => {
       const body = controlledSseResponse();
       const fetchMock = vi.fn().mockResolvedValue(body.response);
